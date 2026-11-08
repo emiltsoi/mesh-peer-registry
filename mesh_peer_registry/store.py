@@ -9,6 +9,27 @@ from typing import Any
 from .models import PeerInfo
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """sqlite3.Connection whose ``with`` block also CLOSES the handle.
+
+    The stdlib connection's ``__exit__`` commits or rolls back but leaves the descriptor open, so
+    every ``with self._conn() as conn:`` in this module leaked one file descriptor per call.
+
+    Measured on the live registry 2026-11-08: 39 new ``registry.sqlite`` handles across 40
+    ``/peers`` requests, and 249 accumulated handles against a 256 soft limit after ~17 days —
+    which is what killed the service. The failure is not a crash: ``accept()`` raises
+    ``OSError [Errno 24] Too many open files`` in the aiohttp loop, so the port stays bound, the
+    process stays alive, and every connection is reset. A health check sees "down"; ``lsof`` sees
+    a live process holding the port. Nothing looks like a leak until you count the descriptors.
+    """
+
+    def __exit__(self, exc_type, exc, tb):  # type: ignore[override]
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
+
 class SqliteStore:
     """SQLite-backed storage for peer records with TTL support."""
 
@@ -18,7 +39,8 @@ class SqliteStore:
         self._init_db()
 
     def _conn(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.path), timeout=5)
+        # factory=: see _ClosingConnection — the default connection leaks one fd per `with` block.
+        conn = sqlite3.connect(str(self.path), timeout=5, factory=_ClosingConnection)
         conn.row_factory = sqlite3.Row
         return conn
 
