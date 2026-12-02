@@ -30,7 +30,7 @@ Hermes, OpenClaw, and diploid-agent share:
 - The same local vault layout (`mesh/agents/<name>/identity.yaml`).
 - The same optional [`mesh-peer-registry`](https://github.com/emiltsoi/mesh-peer-registry) server for multi-host discovery.
 
-This means a Hermes fleet agent can `mesh_send` to a diploid agent, and the diploid agent can reply to an OpenClaw agent, with the same identity and envelope format everywhere. `dsh-fleet-mesh` implements the same wire-envelope/signing family with its own deployment cache and registry client; verify exact cross-runtime interoperability before relying on it.
+This means a Hermes fleet agent can `mesh_send` to a diploid agent, and the diploid agent can reply to an OpenClaw agent, with the same identity and envelope format everywhere. `dsh-fleet-mesh` implements the same wire-envelope/signing family with its own deployment cache and registry client, and is operational and tested.
 
 ## Features
 
