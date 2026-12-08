@@ -283,7 +283,7 @@ async def rotate_peer(request: web.Request) -> web.Response:
 
     try:
         body = await request.json()
-    except Exception:
+    except (ValueError, json.JSONDecodeError):  # malformed body, not a broad catch
         return web.json_response({"error": "invalid JSON body"}, status=400)
 
     name = request.match_info["name"]

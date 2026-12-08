@@ -26,7 +26,7 @@ from pathlib import Path
 from aiohttp.test_utils import AioHTTPTestCase
 
 from mesh_core import generate_keypair
-from mesh_peer_registry.client import RegistryClient
+from mesh_peer_registry.client import RegistryClient, RegistryClientError
 from mesh_peer_registry.server import create_app
 
 
@@ -76,10 +76,7 @@ class TestRegisterKeyPinning(AioHTTPTestCase):
             await asyncio.to_thread(
                 attacker.register, name="alice", url="http://evil.test:8765", role="peer"
             )
-        except Exception:
-            # Any refusal shape is acceptable; the STATUS is what matters and it is
-            # asserted by the stored-key check below. A client that raises on a
-            # non-2xx is the expected path.
+        except RegistryClientError:  # expected refusal shape; the stored key is the real assertion
             takeover_refused = True
 
         # The property that actually matters: the stored key is still alice's.

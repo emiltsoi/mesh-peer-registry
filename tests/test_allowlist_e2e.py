@@ -10,10 +10,8 @@ only way to pass is for the middleware chain to actually refuse.
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import tempfile
-import unittest
 from pathlib import Path
 
 from aiohttp.test_utils import AioHTTPTestCase
@@ -71,10 +69,10 @@ class TestAllowlistMiddlewareEndToEnd(AioHTTPTestCase):
         *complement*: the middleware is installed and produces a distinct,
         documented refusal status rather than a framework error.
         """
-        from mesh_peer_registry import server as srv
-
         # The middleware must be IN the chain, in first position.
         import inspect
+
+        from mesh_peer_registry import server as srv
 
         src = inspect.getsource(srv.create_app)
         assert "allowlist_middleware" in src, "allowlist_middleware is not in the middleware chain"
