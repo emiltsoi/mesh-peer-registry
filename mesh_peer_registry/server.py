@@ -35,6 +35,50 @@ def _admin_token() -> str:
     return os.getenv("MESH_REGISTRY_ADMIN_TOKEN", "")
 
 
+# ── source-address allowlist (2026-12-08) ──────────────────────────────────────
+# `--host` is a single bind address, so it cannot express "our LAN segment AND
+# the tailnet" — the fleet has wives on 192.168.1.0/24, on the tailnet, and on
+# loopback, and any one bind address silently drops the others. The boundary
+# therefore belongs here, in the app, as a source filter.
+#
+# FAILS CLOSED: loopback is always allowed so local wives never depend on config;
+# everything else needs an explicit MESH_REGISTRY_ALLOW_CIDRS entry. An unset or
+# unparseable list must NOT mean "allow everyone" — the absence of a flag is not
+# permission.
+DEFAULT_ALLOWED_CIDRS = ("127.0.0.0/8", "::1/128")
+
+
+def _allow_cidrs() -> tuple[str, ...]:
+    raw = os.getenv("MESH_REGISTRY_ALLOW_CIDRS", "").strip()
+    if not raw:
+        return DEFAULT_ALLOWED_CIDRS
+    extra = tuple(p.strip() for p in raw.split(",") if p.strip())
+    return DEFAULT_ALLOWED_CIDRS + extra
+
+
+def _peer_allowed(peer_ip: str | None) -> bool:
+    """True when the request's source address is inside the allowlist.
+
+    A None/unparseable address is REFUSED: failing closed is the whole point.
+    """
+    if not peer_ip:
+        return False
+    import ipaddress
+
+    try:
+        addr = ipaddress.ip_address(peer_ip.split("%", 1)[0])
+    except ValueError:
+        return False
+    for spec in _allow_cidrs():
+        try:
+            if addr in ipaddress.ip_network(spec, strict=False):
+                return True
+        except ValueError:
+            logger.warning("ignoring unparseable MESH_REGISTRY_ALLOW_CIDRS entry: %r", spec)
+    return False
+
+
+
 def _validate_name(name: str) -> bool:
     return bool(name and _NAME_RE.match(name))
 
@@ -82,6 +126,33 @@ async def register(request: web.Request) -> web.Response:
         return web.json_response({"error": "invalid signature"}, status=401)
 
     store: SqliteStore = request.app[AppKeyStore]
+
+    # ── key pinning (2026-12-08) ──────────────────────────────────────────────
+    # Verifying against the SUBMITTED key proves only that the caller owns the
+    # key they sent. It proves nothing about who previously held this NAME — so
+    # without this block any caller can overwrite a peer's stored key and be
+    # trusted as them by every consumer that fetches sender keys from here.
+    # `delete_peer` below has always done this correctly; registration did not.
+    #
+    # A key CHANGE for an existing name therefore requires a signature from the
+    # key currently on record: the same proof deregistration demands. A first
+    # registration is unaffected (there is nothing to pin against), and a
+    # legitimate peer re-registering with ITS OWN key is unaffected.
+    existing = store.get(payload["name"])
+    if existing is not None and existing.public_key != public_key:
+        if not verify_json(existing.public_key, payload, sig):
+            logger.warning(
+                "refused key rotation for name=%s: signature does not match the key on record",
+                payload["name"],
+            )
+            return web.json_response(
+                {
+                    "error": "public_key change requires a signature from the key on record",
+                    "name": payload["name"],
+                },
+                status=409,
+            )
+
     store.put(PeerInfo(**payload))
     logger.info("registered peer name=%s url=%s", payload["name"], payload["url"])
     return web.json_response({"ok": True, "peer": payload})
@@ -201,6 +272,21 @@ async def admin_token_middleware(request: web.Request, handler):
 
 
 @web.middleware
+async def allowlist_middleware(request: web.Request, handler):
+    """Refuse requests from outside MESH_REGISTRY_ALLOW_CIDRS.
+
+    Placed FIRST in the chain: an unauthorised caller should not reach the
+    HTTPS check, the admin-token path, or the rate limiter — or learn anything
+    from how those respond.
+    """
+    peer_ip = request.remote
+    if not _peer_allowed(peer_ip):
+        logger.warning("refused request from %s (not in MESH_REGISTRY_ALLOW_CIDRS)", peer_ip)
+        return web.json_response({"error": "source address not allowed"}, status=403)
+    return await handler(request)
+
+
+@web.middleware
 async def secure_middleware(request: web.Request, handler):
     allow_insecure = os.getenv("MESH_REGISTRY_ALLOW_INSECURE", "").lower() in ("1", "true", "yes")
     behind_proxy = os.getenv("MESH_REGISTRY_BEHIND_PROXY", "").lower() in ("1", "true", "yes")
@@ -246,7 +332,7 @@ async def rate_limit_middleware(request: web.Request, handler):
 
 def create_app(store_path: str | None = None) -> web.Application:
     store_path = store_path or os.path.expanduser("~/.mesh/registry.sqlite")
-    app = web.Application(middlewares=[secure_middleware, admin_token_middleware, rate_limit_middleware])
+    app = web.Application(middlewares=[allowlist_middleware, secure_middleware, admin_token_middleware, rate_limit_middleware])
     app[AppKeyStore] = SqliteStore(Path(store_path))
     app.router.add_post("/register", register)
     app.router.add_get("/peers", list_peers)
