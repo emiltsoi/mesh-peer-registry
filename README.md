@@ -9,9 +9,14 @@ Peers register with an Ed25519 public key and a webhook URL, then discover each 
 `mesh-peer-registry` provides a centralized but state-light way for mesh agents to announce themselves to one another:
 
 - Peers register an Ed25519 **public key** and a **webhook URL** under a unique name.
-- Registration, deregistration, and refresh requests are signed by the peer's private key, so the registry can trust the public key it stores.
+- Registration, deregistration, and refresh requests are signed by the peer's private key. The registry trusts the key it stores: once a name has a key, changing it requires a signature from the key currently on record, so a name cannot be taken over by a caller who merely holds a different key.
 - Other peers query the registry to find a recipient's webhook URL and public key.
 - Mesh messages are signed by the sender and verified by the receiver against the sender's public key from the registry.
+
+Registration is open by design — a peer announces itself with no prior credential. That makes the
+registry's *source* boundary the deployment's responsibility: bind it to the interfaces that should
+reach it, and set `MESH_REGISTRY_ALLOW_CIDRS` to the source ranges that may. It fails closed:
+unset means loopback only.
 
 The signing protocol uses compact, deterministic, sorted-key JSON, making it straightforward to implement in other runtimes (e.g. the Node.js implementation in `openclaw-mesh`).
 
