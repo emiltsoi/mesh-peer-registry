@@ -250,6 +250,82 @@ async def delete_peer(request: web.Request) -> web.Response:
     return web.json_response({"ok": True})
 
 
+async def rotate_peer(request: web.Request) -> web.Response:
+    """Replace a peer's stored public key. ADMIN ONLY.
+
+    WHY THIS EXISTS, and why it is not a convenience. Key pinning (in `register`)
+    means a name's key can only be changed by the holder of the key on record.
+    Sound — but it also means a peer who LOSES its key can never rotate, and
+    cannot even deregister (`delete_peer` also verifies against the stored key),
+    so the name is bricked and the only escape is editing sqlite by hand. Rotation
+    without a recovery path turns "an attacker can steal a name" into "the owner
+    can permanently lose one". This is that recovery path.
+
+    AUTHORISATION: `X-Admin-Token` compared against MESH_REGISTRY_ADMIN_TOKEN.
+    It FAILS CLOSED — if no token is configured the route refuses everything,
+    because an unguarded rotation endpoint is the original takeover defect wearing
+    a different name. Comparison uses `secrets.compare_digest` so the check does
+    not leak the token through timing.
+    """
+    import secrets as _secrets
+
+    expected = _admin_token()
+    if not expected:
+        logger.error("rotate refused for name=%s: no MESH_REGISTRY_ADMIN_TOKEN configured", request.match_info.get("name"))
+        return web.json_response(
+            {"error": "rotation is not configured on this registry (no admin token)"},
+            status=503,
+        )
+    supplied = request.headers.get("X-Admin-Token", "")
+    if not supplied or not _secrets.compare_digest(supplied, expected):
+        logger.warning("rotate refused: bad admin token")
+        return web.json_response({"error": "unauthorized"}, status=401)
+
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "invalid JSON body"}, status=400)
+
+    name = request.match_info["name"]
+    new_key = body.get("public_key")
+    if not isinstance(new_key, str) or not new_key.strip():
+        return web.json_response({"error": "body must carry public_key"}, status=400)
+
+    store: SqliteStore = request.app[AppKeyStore]
+    peer = store.get(name)
+    if not peer:
+        return web.json_response({"error": "not found"}, status=404)
+
+    if peer.public_key == new_key:
+        return web.json_response(
+            {"ok": True, "name": name, "note": "key unchanged"}, status=200
+        )
+
+    updated = PeerInfo(
+        name=peer.name,
+        url=peer.url,
+        public_key=new_key,
+        role=peer.role,
+        description=peer.description,
+        ttl=peer.ttl,
+    )
+    store.put(updated)
+    logger.warning(
+        "ADMIN KEY ROTATION name=%s (old key fingerprint %s -> new %s)",
+        name,
+        _fingerprint(peer.public_key),
+        _fingerprint(new_key),
+    )
+    return web.json_response({"ok": True, "name": name, "rotated": True})
+
+
+def _fingerprint(pem: str) -> str:
+    """Short, non-reversible fingerprint for the log — never log a full key."""
+    import hashlib
+
+    return hashlib.sha256(pem.encode()).hexdigest()[:12]
+
+
 async def refresh_peer(request: web.Request) -> web.Response:
     """Refresh last_seen for a peer (prevents TTL expiry)."""
     name = request.match_info["name"]
@@ -382,6 +458,7 @@ def create_app(store_path: str | None = None) -> web.Application:
     app.router.add_get("/peers/{name}", get_peer)
     app.router.add_post("/peers/{name}/refresh", refresh_peer)
     app.router.add_delete("/peers/{name}", delete_peer)
+    app.router.add_post("/peers/{name}/rotate", rotate_peer)
     app.router.add_get("/health", health)
     app.router.add_get("/metrics", metrics)
     app.cleanup_ctx.append(_reaper_context)
