@@ -119,6 +119,60 @@ class TestRegisterKeyPinning(AioHTTPTestCase):
             f"legitimate re-registration did not update the url: {stored.url}"
         )
 
+    async def test_rotation_signed_by_old_key_is_accepted(self):
+        """THE CASE THAT LET A DEAD CHECK SHIP GREEN.
+
+        Rotation must actually WORK: announce a new public_key, sign with the key
+        currently on record, and the stored key changes.
+
+        The first version of this fix put the stored-key check in a SECOND
+        sequential gate, which is unreachable — one Ed25519 signature cannot verify
+        under two distinct keys — so every key change was refused, and nothing
+        noticed because no test tried to rotate. Measured after the fix:
+        sig(old)×submitted=False, sig(new)×stored=False.
+        """
+        old_priv, old_pub = generate_keypair()
+        _new_priv, new_pub = generate_keypair()
+
+        await asyncio.to_thread(
+            self._client(old_priv, old_pub).register,
+            name="rotating", url="http://rot.test:8765", role="peer",
+        )
+
+        # Rotate by POSTING /register directly, NOT via register(): the client's
+        # register() calls refresh() afterwards, and refresh signs with
+        # private_key_pem while the server verifies against the key it now holds —
+        # so a rotation that legitimately changes the stored key makes the trailing
+        # refresh fail 401. That is a client-sequencing artifact, not the pinning.
+        from mesh_core import sign_json
+
+        payload = {
+            "name": "rotating",
+            "url": "http://rot.test:8765",
+            "public_key": new_pub,
+            "role": "peer",
+            "description": "",
+        }
+        sig = await asyncio.to_thread(sign_json, old_priv, payload)
+        resp = await self.client.post(
+            "/register",
+            data=json.dumps(payload),
+            headers={"X-Mesh-Signature": sig, "Content-Type": "application/json"},
+        )
+        assert resp.status == 200, (
+            f"rotation signed by the key on record was refused (HTTP {resp.status}): "
+            f"{await resp.text()}"
+        )
+
+        stored = await asyncio.to_thread(
+            self._client(old_priv, old_pub).get_peer, "rotating"
+        )
+        assert stored is not None
+        assert stored.public_key == new_pub, (
+            "rotation signed by the key on record was refused — the rotation path is "
+            "dead code and a peer whose key is compromised can never rotate"
+        )
+
 
 class TestRegisterAllowlist(unittest.TestCase):
     """The CIDR allowlist must FAIL CLOSED.

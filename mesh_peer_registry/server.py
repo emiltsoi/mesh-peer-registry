@@ -69,6 +69,12 @@ def _peer_allowed(peer_ip: str | None) -> bool:
         addr = ipaddress.ip_address(peer_ip.split("%", 1)[0])
     except ValueError:
         return False
+    # v4-MAPPED v6 (::ffff:192.168.1.48) never matches a v4 CIDR, so on a
+    # dual-stack bind every LAN peer arrives mapped and is refused — and the
+    # "loopback always allowed" guarantee silently breaks for ::ffff:127.0.0.1.
+    # Unmap before matching. (Found in review; fails closed, so availability not
+    # security, but it breaks the guarantee this function advertises.)
+    addr = getattr(addr, "ipv4_mapped", None) or addr
     for spec in _allow_cidrs():
         try:
             if addr in ipaddress.ip_network(spec, strict=False):
@@ -76,6 +82,28 @@ def _peer_allowed(peer_ip: str | None) -> bool:
         except ValueError:
             logger.warning("ignoring unparseable MESH_REGISTRY_ALLOW_CIDRS entry: %r", spec)
     return False
+
+
+def _request_peer_ip(request: web.Request) -> str | None:
+    """The address to judge for the allowlist — proxy-aware, and it matters.
+
+    Under MESH_REGISTRY_BEHIND_PROXY (a supported deployment, cli.py) every
+    request's `remote` is the PROXY's address. Judging `remote` alone therefore
+    makes a same-host proxy present every caller as 127.0.0.1 and the allowlist
+    admits the whole internet — the boundary would look present and do nothing.
+    This is the same pattern `_rate_limit_key` already uses.
+
+    `X-Forwarded-For` is only trusted when the DIRECT peer is itself allowed:
+    otherwise a caller reaching the app directly could set the header and name
+    itself into the allowlist.
+    """
+    direct = request.remote
+    behind_proxy = os.getenv("MESH_REGISTRY_BEHIND_PROXY", "").lower() in ("1", "true", "yes")
+    if behind_proxy and _peer_allowed(direct):
+        forwarded = request.headers.get("X-Forwarded-For", "")
+        if forwarded:
+            return forwarded.split(",")[0].strip() or direct
+    return direct
 
 
 
@@ -122,36 +150,51 @@ async def register(request: web.Request) -> web.Response:
 
     payload = {k: body[k] for k in REGISTRY_FIELDS if k in body}
     public_key = body["public_key"]
-    if not verify_json(public_key, payload, sig):
-        return web.json_response({"error": "invalid signature"}, status=401)
 
     store: SqliteStore = request.app[AppKeyStore]
 
     # ── key pinning (2026-12-08) ──────────────────────────────────────────────
-    # Verifying against the SUBMITTED key proves only that the caller owns the
-    # key they sent. It proves nothing about who previously held this NAME — so
-    # without this block any caller can overwrite a peer's stored key and be
-    # trusted as them by every consumer that fetches sender keys from here.
-    # `delete_peer` below has always done this correctly; registration did not.
+    # Verifying against the SUBMITTED key proves only that the caller owns the key
+    # they sent. It proves nothing about who previously held this NAME — so without
+    # this block any caller could overwrite a peer's stored key and be trusted as
+    # them by every consumer that fetches sender keys from here. `delete_peer`
+    # below has always done it correctly; registration did not.
     #
-    # A key CHANGE for an existing name therefore requires a signature from the
-    # key currently on record: the same proof deregistration demands. A first
-    # registration is unaffected (there is nothing to pin against), and a
-    # legitimate peer re-registering with ITS OWN key is unaffected.
+    # A key CHANGE for an existing name must therefore carry a signature from the
+    # key CURRENTLY ON RECORD — the same proof deregistration demands. First
+    # registration is unaffected (nothing to pin against) and a peer re-registering
+    # with its OWN key is unaffected.
+    #
+    # NOTE the structure, and it is not cosmetic: the stored key is an ALTERNATIVE
+    # SIGNER inside the one signature check, never a second sequential gate. A
+    # second gate is unreachable — one Ed25519 signature over one payload cannot
+    # verify under two distinct keys, so `check(submitted)` followed by
+    # `check(stored)` can never both pass, and the rotation path would be dead
+    # code that ships green. (Caught in review; measured: sig(old)×submitted=False,
+    # sig(new)×stored=False.)
     existing = store.get(payload["name"])
-    if existing is not None and existing.public_key != public_key:
-        if not verify_json(existing.public_key, payload, sig):
-            logger.warning(
-                "refused key rotation for name=%s: signature does not match the key on record",
-                payload["name"],
-            )
-            return web.json_response(
-                {
-                    "error": "public_key change requires a signature from the key on record",
-                    "name": payload["name"],
-                },
-                status=409,
-            )
+    key_changed = existing is not None and existing.public_key != public_key
+
+    sig_ok = verify_json(public_key, payload, sig) or (
+        key_changed and verify_json(existing.public_key, payload, sig)
+    )
+    if not sig_ok:
+        return web.json_response({"error": "invalid signature"}, status=401)
+
+    if key_changed and verify_json(public_key, payload, sig):
+        # The key changed and the signature is from the NEW key only: that is a
+        # submission, not a rotation. Rotation must be authorised by the old key.
+        logger.warning(
+            "refused unauthorised key change for name=%s (signature does not match the key on record)",
+            payload["name"],
+        )
+        return web.json_response(
+            {
+                "error": "public_key change requires a signature from the key on record",
+                "name": payload["name"],
+            },
+            status=409,
+        )
 
     store.put(PeerInfo(**payload))
     logger.info("registered peer name=%s url=%s", payload["name"], payload["url"])
@@ -279,7 +322,7 @@ async def allowlist_middleware(request: web.Request, handler):
     HTTPS check, the admin-token path, or the rate limiter — or learn anything
     from how those respond.
     """
-    peer_ip = request.remote
+    peer_ip = _request_peer_ip(request)
     if not _peer_allowed(peer_ip):
         logger.warning("refused request from %s (not in MESH_REGISTRY_ALLOW_CIDRS)", peer_ip)
         return web.json_response({"error": "source address not allowed"}, status=403)
