@@ -18,6 +18,23 @@ registry's *source* boundary the deployment's responsibility: bind it to the int
 reach it, and set `MESH_REGISTRY_ALLOW_CIDRS` to the source ranges that may. It fails closed:
 unset means loopback only.
 
+### Recovering a lost key
+
+Because a key change requires the key on record, a peer that loses its private key cannot rotate
+and cannot deregister. Recovery is an admin operation, not a peer operation:
+
+```bash
+curl -X POST "$REGISTRY/peers/<name>/rotate" \
+     -H "X-Admin-Token: $MESH_REGISTRY_ADMIN_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"public_key": "<new PEM>"}'
+```
+
+It fails closed: with no `MESH_REGISTRY_ADMIN_TOKEN` configured on the server the route refuses
+(`503`), because an unguarded rotation endpoint would be the same takeover defect through a new
+door. The token is a bearer credential — it authorises any peer's identity — so it belongs in a
+`0600` file the service reads, never in a repository or a command line that lands in history.
+
 The signing protocol uses compact, deterministic, sorted-key JSON, making it straightforward to implement in other runtimes (e.g. the Node.js implementation in `openclaw-mesh`).
 
 ## Cross-harness mesh
