@@ -87,14 +87,16 @@ For production, serve over HTTPS with `--ssl-cert` / `--ssl-key` and set `MESH_R
 | `--reaper-interval` | `60.0` | Interval in seconds between TTL reaping passes. |
 | `--admin-token` | — | Token required for `/health` and `/metrics`. |
 | `--ssl-cert` / `--ssl-key` | — | Optional TLS certificate and key for HTTPS. |
-| `--behind-proxy` | `false` | Trust `X-Forwarded-Proto` and `X-Forwarded-For` from a reverse proxy. |
+| `--behind-proxy` | `false` | Trust `X-Forwarded-Proto` and `X-Forwarded-For` from a reverse proxy. `X-Forwarded-For` is accepted only from `MESH_REGISTRY_TRUSTED_PROXY_CIDRS` (loopback by default). |
 | `--rate-limit` | `0` | Maximum registrations per IP per minute (`0` disables). |
 | `--hsts` | `false` | Emit `Strict-Transport-Security` for HTTPS responses. |
 
 Environment variables mirror the flags and middleware settings:
 
 - `MESH_REGISTRY_ALLOW_INSECURE` — set to `1` to allow plain HTTP requests.
+- `MESH_REGISTRY_ALLOW_CIDRS` — comma-separated source CIDRs beyond loopback that may use the registry. Entries must be exact networks; an entry with host bits set is rejected at startup.
 - `MESH_REGISTRY_BEHIND_PROXY` — set to `1` to enable proxy header handling.
+- `MESH_REGISTRY_TRUSTED_PROXY_CIDRS` — comma-separated proxy source CIDRs whose `X-Forwarded-For` header may be trusted (loopback only by default).
 - `MESH_REGISTRY_RATE_LIMIT` — per-IP registration limit per minute (`0` disables).
 - `MESH_REGISTRY_HSTS` — set to `1` to emit HSTS headers.
 - `MESH_REGISTRY_PIN` — when set, the client verifies the server certificate SPKI matches this SHA-256 hex digest.

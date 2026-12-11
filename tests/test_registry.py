@@ -263,7 +263,10 @@ class TestRegistryServer(AioHTTPTestCase):
             resp = await self.client.request(
                 "GET",
                 "/peers",
-                headers={"X-Forwarded-Proto": "https"},
+                headers={
+                    "X-Forwarded-Proto": "https",
+                    "X-Forwarded-For": "127.0.0.1",
+                },
             )
             assert resp.status == 200
             assert "Strict-Transport-Security" in resp.headers
@@ -281,7 +284,10 @@ class TestRegistryServer(AioHTTPTestCase):
             resp = await self.client.request(
                 "GET",
                 "/peers",
-                headers={"X-Forwarded-Proto": "https"},
+                headers={
+                    "X-Forwarded-Proto": "https",
+                    "X-Forwarded-For": "127.0.0.1",
+                },
             )
             assert resp.status == 200
             assert "Strict-Transport-Security" not in resp.headers

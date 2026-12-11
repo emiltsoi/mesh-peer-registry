@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import os
@@ -12,6 +13,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from aiohttp import web
+from cryptography.hazmat.primitives import serialization
+
+from mesh_core.crypto import _load_public_key
 
 from .crypto import verify_json
 from .models import PeerInfo
@@ -29,6 +33,8 @@ REQUIRED_FIELDS = {"name", "url", "public_key"}
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 _rate_limit_state: dict[str, tuple[int, float]] = {}
+_RATE_LIMIT_WINDOW_SECONDS = 60
+_RATE_LIMIT_MAX_KEYS = 10_000
 
 
 def _admin_token() -> str:
@@ -46,14 +52,73 @@ def _admin_token() -> str:
 # unparseable list must NOT mean "allow everyone" — the absence of a flag is not
 # permission.
 DEFAULT_ALLOWED_CIDRS = ("127.0.0.0/8", "::1/128")
+DEFAULT_TRUSTED_PROXY_CIDRS = ("127.0.0.0/8", "::1/128")
+
+
+def _configured_network_specs(setting: str) -> tuple[str, ...] | None:
+    raw = os.getenv(setting)
+    if raw is None:
+        return None
+    # Do not discard empty comma elements here: an empty element is malformed
+    # configuration, and silently dropping it can turn a one-character typo into
+    # an empty trust boundary. `_parse_networks` rejects it at startup.
+    return tuple(part.strip() for part in raw.split(","))
 
 
 def _allow_cidrs() -> tuple[str, ...]:
-    raw = os.getenv("MESH_REGISTRY_ALLOW_CIDRS", "").strip()
-    if not raw:
+    configured = _configured_network_specs("MESH_REGISTRY_ALLOW_CIDRS")
+    if configured is None:
         return DEFAULT_ALLOWED_CIDRS
-    extra = tuple(p.strip() for p in raw.split(",") if p.strip())
-    return DEFAULT_ALLOWED_CIDRS + extra
+    return DEFAULT_ALLOWED_CIDRS + configured
+
+
+def _trusted_proxy_cidrs() -> tuple[str, ...]:
+    configured = _configured_network_specs("MESH_REGISTRY_TRUSTED_PROXY_CIDRS")
+    if configured is None:
+        return DEFAULT_TRUSTED_PROXY_CIDRS
+    return configured
+
+
+def _parse_networks(specs: tuple[str, ...], setting: str):
+    if not specs:
+        raise ValueError(f"{setting} must configure at least one network")
+    networks = []
+    for spec in specs:
+        try:
+            # strict=True is the security boundary: 192.168.1.1/0 is a host in
+            # the /0, not a network, and normalising it would silently widen the
+            # boundary to every IPv4 source on the internet.
+            networks.append(ipaddress.ip_network(spec, strict=True))
+        except ValueError as exc:
+            raise ValueError(f"invalid {setting} entry {spec!r}: {exc}") from exc
+    return tuple(networks)
+
+
+def _allow_networks():
+    return _parse_networks(_allow_cidrs(), "MESH_REGISTRY_ALLOW_CIDRS")
+
+
+def _trusted_proxy_networks():
+    return _parse_networks(_trusted_proxy_cidrs(), "MESH_REGISTRY_TRUSTED_PROXY_CIDRS")
+
+
+def _parse_ip(peer_ip: str | None):
+    if not peer_ip:
+        return None
+    try:
+        addr = ipaddress.ip_address(peer_ip.split("%", 1)[0])
+    except ValueError:
+        return None
+    # v4-MAPPED v6 (::ffff:192.168.1.48) never matches a v4 CIDR, so on a
+    # dual-stack bind every LAN peer arrives mapped and is refused — and the
+    # "loopback always allowed" guarantee silently breaks for ::ffff:127.0.0.1.
+    # Unmap before matching. (Found in review; fails closed, so availability not
+    # security, but it breaks the guarantee this function advertises.)
+    return getattr(addr, "ipv4_mapped", None) or addr
+
+
+def _in_networks(addr, networks) -> bool:
+    return any(addr.version == network.version and addr in network for network in networks)
 
 
 def _peer_allowed(peer_ip: str | None) -> bool:
@@ -61,27 +126,40 @@ def _peer_allowed(peer_ip: str | None) -> bool:
 
     A None/unparseable address is REFUSED: failing closed is the whole point.
     """
-    if not peer_ip:
+    addr = _parse_ip(peer_ip)
+    if addr is None:
         return False
-    import ipaddress
+    return _in_networks(addr, _allow_networks())
 
-    try:
-        addr = ipaddress.ip_address(peer_ip.split("%", 1)[0])
-    except ValueError:
-        return False
-    # v4-MAPPED v6 (::ffff:192.168.1.48) never matches a v4 CIDR, so on a
-    # dual-stack bind every LAN peer arrives mapped and is refused — and the
-    # "loopback always allowed" guarantee silently breaks for ::ffff:127.0.0.1.
-    # Unmap before matching. (Found in review; fails closed, so availability not
-    # security, but it breaks the guarantee this function advertises.)
-    addr = getattr(addr, "ipv4_mapped", None) or addr
-    for spec in _allow_cidrs():
-        try:
-            if addr in ipaddress.ip_network(spec, strict=False):
-                return True
-        except ValueError:
-            logger.warning("ignoring unparseable MESH_REGISTRY_ALLOW_CIDRS entry: %r", spec)
-    return False
+
+def _trusted_proxy(peer_ip: str | None) -> bool:
+    addr = _parse_ip(peer_ip)
+    return addr is not None and _in_networks(addr, _trusted_proxy_networks())
+
+
+def _loopback(peer_ip: str | None) -> bool:
+    addr = _parse_ip(peer_ip)
+    return addr is not None and addr.is_loopback
+
+
+def _canonical_ip_text(peer_ip: str | None) -> str | None:
+    addr = _parse_ip(peer_ip)
+    return str(addr) if addr is not None else peer_ip
+
+
+def _forwarded_for_values(headers) -> list[str]:
+    """Return every X-Forwarded-For header line in wire order.
+
+    aiohttp uses a multidict precisely because duplicate header lines are real
+    input. A reverse proxy is not required to comma-merge the client's line with
+    its own, so reading only `.get()` would silently discard whichever line was
+    not first. Tests and callers using a plain dict still get sensible behaviour,
+    but such a dict cannot represent the multi-line attack shape.
+    """
+    if hasattr(headers, "getall"):
+        return list(headers.getall("X-Forwarded-For", []))
+    value = headers.get("X-Forwarded-For")
+    return [] if value is None else [value]
 
 
 def _request_peer_ip(request: web.Request) -> str | None:
@@ -91,19 +169,50 @@ def _request_peer_ip(request: web.Request) -> str | None:
     request's `remote` is the PROXY's address. Judging `remote` alone therefore
     makes a same-host proxy present every caller as 127.0.0.1 and the allowlist
     admits the whole internet — the boundary would look present and do nothing.
-    This is the same pattern `_rate_limit_key` already uses.
 
-    `X-Forwarded-For` is only trusted when the DIRECT peer is itself allowed:
-    otherwise a caller reaching the app directly could set the header and name
-    itself into the allowlist.
+    X-Forwarded-For is trusted only when the direct peer is a configured trusted
+    proxy (loopback by default; MESH_REGISTRY_TRUSTED_PROXY_CIDRS for a remote
+    proxy). When proxy mode is on there is no safe fallback to the direct peer:
+    if that peer is not trusted, or a trusted proxy supplies no usable forwarded
+    chain, the correct verdict is refusal.
+
+    Duplicate header lines are one ordered list. The trusted hop is the LAST
+    value of the LAST line — entries to its left may have been supplied by the
+    client or by upstreams using non-IP forms, so they are not parsed as source
+    addresses at all. Empty entries still poison the chain because they mean the
+    list framing itself is malformed. A narrow exception lets a local monitor
+    GET /health from loopback without XFF; that endpoint is intentionally small
+    and is the only availability exception.
     """
     direct = request.remote
     behind_proxy = os.getenv("MESH_REGISTRY_BEHIND_PROXY", "").lower() in ("1", "true", "yes")
-    if behind_proxy and _peer_allowed(direct):
-        forwarded = request.headers.get("X-Forwarded-For", "")
-        if forwarded:
-            return forwarded.split(",")[0].strip() or direct
-    return direct
+    if not behind_proxy:
+        return _canonical_ip_text(direct)
+
+    forwarded_values = _forwarded_for_values(request.headers)
+    if (
+        not forwarded_values
+        and getattr(request, "method", "") == "GET"
+        and getattr(request, "path", "") == "/health"
+        and _loopback(direct)
+    ):
+        return _canonical_ip_text(direct)
+    if not _trusted_proxy(direct):
+        return None
+    if not forwarded_values:
+        return None
+
+    entries: list[str] = []
+    for value in forwarded_values:
+        entries.extend(part.strip() for part in value.split(","))
+    if not entries or any(not entry for entry in entries):
+        return None
+
+    trusted_hop = entries[-1]
+    trusted_addr = _parse_ip(trusted_hop)
+    if trusted_addr is None:
+        return None
+    return str(trusted_addr)
 
 
 
@@ -117,7 +226,27 @@ def _validate_url(url: str) -> bool:
 
 
 def _validate_public_key(public_key: str) -> bool:
-    return isinstance(public_key, str) and "BEGIN PUBLIC KEY" in public_key and "END PUBLIC KEY" in public_key
+    return _public_key_material(public_key) is not None
+
+
+def _public_key_material(public_key: str) -> bytes | None:
+    if not isinstance(public_key, str):
+        return None
+    try:
+        key = _load_public_key(public_key)
+    except (TypeError, ValueError):
+        return None
+    return key.public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+
+
+def _same_public_key_material(first: str, second: str) -> bool:
+    if first == second:
+        return True
+    first_material = _public_key_material(first)
+    return first_material is not None and first_material == _public_key_material(second)
 
 
 async def _json_body(request: web.Request) -> dict:
@@ -173,7 +302,9 @@ async def register(request: web.Request) -> web.Response:
     # code that ships green. (Caught in review; measured: sig(old)×submitted=False,
     # sig(new)×stored=False.)
     existing = store.get(payload["name"])
-    key_changed = existing is not None and existing.public_key != public_key
+    key_changed = existing is not None and not _same_public_key_material(
+        existing.public_key, public_key
+    )
 
     sig_ok = verify_json(public_key, payload, sig) or (
         key_changed and verify_json(existing.public_key, payload, sig)
@@ -290,6 +421,8 @@ async def rotate_peer(request: web.Request) -> web.Response:
     new_key = body.get("public_key")
     if not isinstance(new_key, str) or not new_key.strip():
         return web.json_response({"error": "body must carry public_key"}, status=400)
+    if not _validate_public_key(new_key):
+        return web.json_response({"error": "invalid public_key"}, status=400)
 
     store: SqliteStore = request.app[AppKeyStore]
     peer = store.get(name)
@@ -423,12 +556,27 @@ async def secure_middleware(request: web.Request, handler):
 
 
 def _rate_limit_key(request: web.Request) -> str | None:
-    behind_proxy = os.getenv("MESH_REGISTRY_BEHIND_PROXY", "").lower() in ("1", "true", "yes")
-    if behind_proxy:
-        forwarded = request.headers.get("X-Forwarded-For", "")
-        if forwarded:
-            return forwarded.split(",")[0].strip()
-    return request.remote
+    # The limiter and the allowlist must be incapable of disagreeing about who
+    # the source is. In particular, neither may treat the client-controlled
+    # leftmost XFF entry as an identity or trust headers from an untrusted peer.
+    return _request_peer_ip(request)
+
+
+def _prune_rate_limit_state(now: float) -> None:
+    expired = [
+        key
+        for key, (_count, window) in _rate_limit_state.items()
+        if now - window > _RATE_LIMIT_WINDOW_SECONDS
+    ]
+    for key in expired:
+        del _rate_limit_state[key]
+
+    # Even a correctly resolved address space can be large. Bound the map so
+    # per-source bookkeeping cannot grow without limit; expired entries are
+    # preferred victims, then insertion order (dict order is stable in Python).
+    while len(_rate_limit_state) >= max(1, _RATE_LIMIT_MAX_KEYS):
+        oldest = next(iter(_rate_limit_state))
+        del _rate_limit_state[oldest]
 
 
 @web.middleware
@@ -439,8 +587,10 @@ async def rate_limit_middleware(request: web.Request, handler):
         key = _rate_limit_key(request)
         if key:
             now = time.time()
+            if key not in _rate_limit_state:
+                _prune_rate_limit_state(now)
             count, window = _rate_limit_state.get(key, (0, 0))
-            if now - window > 60:
+            if now - window > _RATE_LIMIT_WINDOW_SECONDS:
                 count, window = 0, now
             count += 1
             _rate_limit_state[key] = (count, window)
@@ -451,6 +601,8 @@ async def rate_limit_middleware(request: web.Request, handler):
 
 def create_app(store_path: str | None = None) -> web.Application:
     store_path = store_path or os.path.expanduser("~/.mesh/registry.sqlite")
+    _allow_networks()
+    _trusted_proxy_networks()
     app = web.Application(middlewares=[allowlist_middleware, secure_middleware, admin_token_middleware, rate_limit_middleware])
     app[AppKeyStore] = SqliteStore(Path(store_path))
     app.router.add_post("/register", register)
