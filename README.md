@@ -101,6 +101,26 @@ Environment variables mirror the flags and middleware settings:
 - `MESH_REGISTRY_HSTS` — set to `1` to emit HSTS headers.
 - `MESH_REGISTRY_PIN` — when set, the client verifies the server certificate SPKI matches this SHA-256 hex digest.
 
+## Deploying behind a reverse proxy
+
+Set `MESH_REGISTRY_BEHIND_PROXY=1` and make sure the proxy's **source address** is listed in
+`MESH_REGISTRY_TRUSTED_PROXY_CIDRS`. The registry refuses a request outright when proxy mode is on
+and the direct peer is not a trusted proxy — it does not fall back to the proxy's own address,
+because that address is not the client's.
+
+- The client address is taken from the **last** `X-Forwarded-For` value, across all header lines. The
+  proxy must **append** the address it observed; a proxy that passes a client-supplied header through
+  unchanged hands the client control of the value.
+- A single-hop proxy is assumed. Behind a chain (CDN → LB → registry) the last hop is the upstream
+  proxy, not the end client.
+- An `X-Forwarded-For` entry in `host:port` form is refused. Prefer a bare address.
+- Direct loopback clients are subject to the same rule; `GET /health` remains reachable from loopback
+  so the service can be monitored.
+
+A malformed network list in either `MESH_REGISTRY_ALLOW_CIDRS` or
+`MESH_REGISTRY_TRUSTED_PROXY_CIDRS` refuses to start rather than silently widening or narrowing the
+boundary.
+
 ## API
 
 | Method | Path | Description |
@@ -109,7 +129,8 @@ Environment variables mirror the flags and middleware settings:
 | `GET` | `/peers` | List peers. Query params: `role`, `limit`, `offset`. Returns `{peers, total, limit, offset}`. |
 | `GET` | `/peers/{name}` | Get one peer. |
 | `POST` | `/peers/{name}/refresh` | Refresh `last_seen` for a peer (prevents TTL expiry). Signed with `X-Mesh-Signature`. |
-| `DELETE` | `/peers/{name}` | Deregister a peer. Signed with `X-Mesh-Signature`. |
+| `DELETE` | `/peers/{name}` | Deregister a peer. Signed with `X-Mesh-Signature` over `{"name", "action": "deregister"}`. |
+| `POST` | `/peers/{name}/rotate` | Operator key rotation. Requires `X-Admin-Token`; refuses with 503 when no admin token is configured. |
 | `GET` | `/health` | Health check. Requires `X-Admin-Token` if `--admin-token` is set. |
 | `GET` | `/metrics` | Basic registry metrics. Requires `X-Admin-Token` if `--admin-token` is set. |
 
