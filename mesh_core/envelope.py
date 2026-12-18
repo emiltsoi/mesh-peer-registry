@@ -115,8 +115,7 @@ def validate_about(value: object) -> str:
             f"Invalid about: {value!r} — sha256 must be 64 lowercase hex"
         )
     if (
-        path.startswith("/")
-        or path.startswith("~")
+        path.startswith(("/", "~"))
         or "://" in path
         or _SCHEME_RE.match(path)
         or any(ch.isspace() for ch in path)
