@@ -19,7 +19,8 @@ _MESH_ENVELOPE_RE = re.compile(
     r"(?:\[session:([^\]]+)\])?"
     r"(?:\[from_session:([^\]]+)\])?"
     r"(?:\[action:([^\]]+)\])?(?:\[reply:([^\]]+)\])?"
-    r"(?:\[ref:([^\]]+)\])?\s*"
+    r"(?:\[ref:([^\]]+)\])?"
+    r"(?:\[about:([^\]]+)\])?(?:\[claim:([^\]]+)\])?(?:\[finding:([^\]]+)\])?\s*"
 )
 
 # Strict pattern for outgoing envelopes: action and reply are required.
@@ -28,7 +29,8 @@ _MESH_ENVELOPE_STRICT_RE = re.compile(
     r"(?:\[session:([^\]]+)\])?"
     r"(?:\[from_session:([^\]]+)\])?"
     r"\[action:([^\]]+)\]\[reply:([^\]]+)\]"
-    r"(?:\[ref:([^\]]+)\])?\s*"
+    r"(?:\[ref:([^\]]+)\])?"
+    r"(?:\[about:([^\]]+)\])?(?:\[claim:([^\]]+)\])?(?:\[finding:([^\]]+)\])?\s*"
 )
 
 
@@ -55,7 +57,9 @@ def validate_envelope_token(token: object, field: str = "token") -> str:
 # `[k:v]` bracket so an unknown token can be REJECTED instead of silently
 # truncating the header into the body (the fail-open decay where
 # `[id:m1][thread:t1][action:do][reply:yes]` read as action=info reply=no).
-_FIELD_LOOP_RE = re.compile(r"\[([A-Za-z_][A-Za-z0-9_]*):([^\]]+)\]")
+# The value may be EMPTY (`[finding:]`) so an empty value is a rejected token, not
+# a place where the header stops parsing and the rest decays into the body.
+_FIELD_LOOP_RE = re.compile(r"\[([A-Za-z_][A-Za-z0-9_]*):([^\]]*)\]")
 
 # Known header keys in canonical order (the order build() emits). `thread`
 # is whitelisted — hermes senders carry it — but deliberately holds no
@@ -71,8 +75,74 @@ _KNOWN_TOKENS = {
     "action": 6,
     "reply": 7,
     "ref": 8,
+    # mesh-standing (WO-20261218-5, SPEC §A1–§A3): optional on every message,
+    # canonical position after `ref`, in the order about, claim, finding.
+    "about": 9,
+    "claim": 10,
+    "finding": 11,
 }
 _FLEX_TOKENS = {"thread"}
+
+
+# ---------------------------------------------------------------------------
+# The three standing/1 token grammars (§A1–§A3)
+#
+# A malformed value is a REJECTION (EnvelopeError), as for any bad token: the
+# parser is strict so a value it cannot read never reaches a peer as prose.
+# ---------------------------------------------------------------------------
+
+_CLAIM_RE = re.compile(r"^C-[0-9a-f]{16}$")
+_ABOUT_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
+
+
+def validate_about(value: object) -> str:
+    """Validate an ``about=<path>@<sha256>`` token value (§A2).
+
+    ``path`` is repo-root-relative — no leading ``/``, no ``~``, no scheme, no
+    whitespace, no ``]``. ``sha256`` is 64 lowercase hex (the digest of the exact
+    bytes the sender read, never "latest"). The transport never fetches the file.
+    """
+    if not isinstance(value, str) or not value:
+        raise EnvelopeError(f"Invalid about: {value!r}")
+    path, sep, sha = value.rpartition("@")
+    if not sep or not path:
+        raise EnvelopeError(
+            f"Invalid about: {value!r}. Expected <path>@<64 lowercase hex sha256>"
+        )
+    if not _ABOUT_SHA_RE.match(sha):
+        raise EnvelopeError(
+            f"Invalid about: {value!r} — sha256 must be 64 lowercase hex"
+        )
+    if (
+        path.startswith("/")
+        or path.startswith("~")
+        or "://" in path
+        or _SCHEME_RE.match(path)
+        or any(ch.isspace() for ch in path)
+        or "]" in path
+    ):
+        raise EnvelopeError(
+            f"Invalid about path: {path!r} — repo-relative; no leading / or ~, "
+            "no scheme, no whitespace, no ]"
+        )
+    return value
+
+
+def validate_claim(value: object) -> str:
+    """Validate a ``claim=C-<16 lowercase hex>`` token value (§A3)."""
+    if not isinstance(value, str) or not _CLAIM_RE.match(value):
+        raise EnvelopeError(
+            f"Invalid claim: {value!r}. Expected C- followed by 16 lowercase hex"
+        )
+    return value
+
+
+def validate_finding(value: object) -> str:
+    """Validate a ``finding=1`` token value — the literal ``1`` only (§A1)."""
+    if not isinstance(value, str) or value != "1":
+        raise EnvelopeError(f"Invalid finding: {value!r} — literal 1 only")
+    return value
 
 
 
@@ -90,12 +160,17 @@ class MeshEnvelope:
     session: str | None = None
     from_session: str | None = None
     body: str = ""
+    # mesh-standing (WO-20261218-5, SPEC §A1): optional on every message.
+    about: str | None = None
+    claim: str | None = None
+    finding: str | None = None
 
     def build(self) -> str:
         """Build the bracketed [mesh] header for this envelope.
 
         Canonical token order (normative for build()):
         [from][to][id][session?][from_session?][action][reply][ref]
+        [about?][claim?][finding?]
         """
         header = "[mesh]"
         if self.version:
@@ -115,6 +190,12 @@ class MeshEnvelope:
         )
         if self.ref:
             header += f"[ref:{validate_envelope_token(self.ref, 'ref')}]"
+        if self.about:
+            header += f"[about:{validate_about(self.about)}]"
+        if self.claim:
+            header += f"[claim:{validate_claim(self.claim)}]"
+        if self.finding:
+            header += f"[finding:{validate_finding(self.finding)}]"
         return f"{header} {self.body}"
 
 
@@ -183,6 +264,9 @@ def parse_envelope(text: str) -> MeshEnvelope:
     version_raw = fields.get("version")
     session_raw = fields.get("session")
     from_session_raw = fields.get("from_session")
+    about_raw = fields.get("about")
+    claim_raw = fields.get("claim")
+    finding_raw = fields.get("finding")
 
     action_val = validate_envelope_token(action_raw or "info", "action")
     if action_val not in {"do", "info"}:
@@ -200,6 +284,9 @@ def parse_envelope(text: str) -> MeshEnvelope:
         if from_session_raw
         else None
     )
+    about = validate_about(about_raw) if about_raw is not None else None
+    claim = validate_claim(claim_raw) if claim_raw is not None else None
+    finding = validate_finding(finding_raw) if finding_raw is not None else None
 
     return MeshEnvelope(
         sender=sender,
@@ -212,6 +299,9 @@ def parse_envelope(text: str) -> MeshEnvelope:
         session=session,
         from_session=from_session,
         body=body_text,
+        about=about,
+        claim=claim,
+        finding=finding,
     )
 
 
