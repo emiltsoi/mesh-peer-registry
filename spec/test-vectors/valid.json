@@ -77,5 +77,84 @@
       "ref": null,
       "body": "default body"
     }
+  },
+  {
+    "name": "with session and from_session",
+    "text": "[mesh][from:vesper][to:vera][id:msg-7][session:review][from_session:chat][action:do][reply:yes] Please review",
+    "expected": {
+      "sender": "vesper",
+      "recipient": "vera",
+      "msg_id": "msg-7",
+      "action": "do",
+      "reply": "yes",
+      "ref": null,
+      "session": "review",
+      "from_session": "chat",
+      "body": "Please review"
+    }
+  },
+  {
+    "name": "with thread after id",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-8][thread:t-42][action:do][reply:yes] Thread body",
+    "expected": {
+      "sender": "hermes-0",
+      "recipient": "diploid-0",
+      "msg_id": "msg-8",
+      "action": "do",
+      "reply": "yes",
+      "ref": null,
+      "thread": "t-42",
+      "body": "Thread body"
+    }
+  },
+  {
+    "name": "with thread after reply",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-9][action:info][reply:no][thread:t-99] Trailing thread",
+    "expected": {
+      "sender": "hermes-0",
+      "recipient": "diploid-0",
+      "msg_id": "msg-9",
+      "action": "info",
+      "reply": "no",
+      "ref": null,
+      "thread": "t-99",
+      "body": "Trailing thread"
+    }
+  },
+  {
+    "name": "standing/1 tokens about claim finding",
+    "text": "[mesh][from:linda][to:cleopatra][id:msg-10][action:info][reply:no][ref:msg-1][about:fleet/shared/scripts/x.py@e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855][claim:C-0123456789abcdef][finding:1] Verified finding",
+    "expected": {
+      "sender": "linda",
+      "recipient": "cleopatra",
+      "msg_id": "msg-10",
+      "action": "info",
+      "reply": "no",
+      "ref": "msg-1",
+      "about": "fleet/shared/scripts/x.py@e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "claim": "C-0123456789abcdef",
+      "finding": "1",
+      "body": "Verified finding"
+    }
+  },
+  {
+    "name": "full canonical envelope with all optional tokens",
+    "text": "[mesh][v:1][from:dsh-0][to:hermes-0][id:msg-11][thread:t-full][session:audit][from_session:ops][action:info][reply:no][ref:msg-10][about:mesh_core/envelope.py@e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855][claim:C-fedcba9876543210][finding:1] Full body",
+    "expected": {
+      "sender": "dsh-0",
+      "recipient": "hermes-0",
+      "msg_id": "msg-11",
+      "version": "1",
+      "thread": "t-full",
+      "session": "audit",
+      "from_session": "ops",
+      "action": "info",
+      "reply": "no",
+      "ref": "msg-10",
+      "about": "mesh_core/envelope.py@e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "claim": "C-fedcba9876543210",
+      "finding": "1",
+      "body": "Full body"
+    }
   }
 ]

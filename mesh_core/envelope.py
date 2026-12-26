@@ -11,46 +11,23 @@ from mesh_core.exceptions import EnvelopeError
 # Tokens appear inside bracket envelope fields and in logs.
 _ENVELOPE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
-# Tolerant receive: action/reply groups are OPTIONAL in the pattern so a
-# receiver can default to conservative values (info/no). Senders MUST include
-# both fields.
-_MESH_ENVELOPE_RE = re.compile(
-    r"^\s*\[mesh\](?:\[v:([^\]]+)\])?\[from:([^\]]+)\]\[to:([^\]]+)\]\[id:([^\]]+)\]"
-    r"(?:\[session:([^\]]+)\])?"
-    r"(?:\[from_session:([^\]]+)\])?"
-    r"(?:\[action:([^\]]+)\])?(?:\[reply:([^\]]+)\])?"
-    r"(?:\[ref:([^\]]+)\])?"
-    r"(?:\[about:([^\]]+)\])?(?:\[claim:([^\]]+)\])?(?:\[finding:([^\]]+)\])?\s*"
-)
-
-# Strict pattern for outgoing envelopes: action and reply are required.
-_MESH_ENVELOPE_STRICT_RE = re.compile(
-    r"^\s*\[mesh\](?:\[v:([^\]]+)\])?\[from:([^\]]+)\]\[to:([^\]]+)\]\[id:([^\]]+)\]"
-    r"(?:\[session:([^\]]+)\])?"
-    r"(?:\[from_session:([^\]]+)\])?"
-    r"\[action:([^\]]+)\]\[reply:([^\]]+)\]"
-    r"(?:\[ref:([^\]]+)\])?"
-    r"(?:\[about:([^\]]+)\])?(?:\[claim:([^\]]+)\])?(?:\[finding:([^\]]+)\])?\s*"
-)
-
 
 def validate_envelope_token(token: object, field: str = "token") -> str:
     """Validate a message id, ref, or agent name.
 
     Envelope tokens appear inside the bracket mesh header and in logs, so
-    they must be short and free of injection/whitespace characters.
+    they must be short and free of injection/whitespace/control characters.
     """
     if not isinstance(token, str):
         raise EnvelopeError(f"{field} must be a string: {token!r}")
-    value = token.strip()
-    if not value:
+    if not token:
         raise EnvelopeError(f"{field} must not be empty")
-    if not _ENVELOPE_TOKEN_RE.match(value):
+    if not _ENVELOPE_TOKEN_RE.fullmatch(token):
         raise EnvelopeError(
-            f"Invalid {field}: {value!r}. "
+            f"Invalid {field}: {token!r}. "
             "Allowed: 1-128 characters from A-Z, a-z, 0-9, _, ., -, :"
         )
-    return value
+    return token
 
 
 # Token-loop parser (N11 — strict). The loop recognizes ANY token-shaped
@@ -100,8 +77,10 @@ def validate_about(value: object) -> str:
     """Validate an ``about=<path>@<sha256>`` token value (§A2).
 
     ``path`` is repo-root-relative — no leading ``/``, no ``~``, no scheme, no
-    whitespace, no ``]``. ``sha256`` is 64 lowercase hex (the digest of the exact
-    bytes the sender read, never "latest"). The transport never fetches the file.
+    backslash, no ``..`` or empty path segments, no whitespace, no ``[`` or ``]``,
+    no control characters. ``sha256`` is 64 lowercase hex (the digest of the
+    exact bytes the sender read, never "latest"). The transport never fetches
+    the file.
     """
     if not isinstance(value, str) or not value:
         raise EnvelopeError(f"Invalid about: {value!r}")
@@ -110,27 +89,32 @@ def validate_about(value: object) -> str:
         raise EnvelopeError(
             f"Invalid about: {value!r}. Expected <path>@<64 lowercase hex sha256>"
         )
-    if not _ABOUT_SHA_RE.match(sha):
+    if not _ABOUT_SHA_RE.fullmatch(sha):
         raise EnvelopeError(
             f"Invalid about: {value!r} — sha256 must be 64 lowercase hex"
         )
+    segments = path.split("/")
     if (
         path.startswith(("/", "~"))
+        or "\\" in path
         or "://" in path
         or _SCHEME_RE.match(path)
-        or any(ch.isspace() for ch in path)
+        or any(seg in ("", "..") for seg in segments)
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path)
+        or "[" in path
         or "]" in path
     ):
         raise EnvelopeError(
             f"Invalid about path: {path!r} — repo-relative; no leading / or ~, "
-            "no scheme, no whitespace, no ]"
+            "no backslash, no .. or empty segments, no scheme, no whitespace, "
+            "no [ or ], no control characters"
         )
     return value
 
 
 def validate_claim(value: object) -> str:
     """Validate a ``claim=C-<16 lowercase hex>`` token value (§A3)."""
-    if not isinstance(value, str) or not _CLAIM_RE.match(value):
+    if not isinstance(value, str) or not _CLAIM_RE.fullmatch(value):
         raise EnvelopeError(
             f"Invalid claim: {value!r}. Expected C- followed by 16 lowercase hex"
         )
@@ -163,37 +147,45 @@ class MeshEnvelope:
     about: str | None = None
     claim: str | None = None
     finding: str | None = None
+    thread: str | None = None
 
     def build(self) -> str:
         """Build the bracketed [mesh] header for this envelope.
 
         Canonical token order (normative for build()):
-        [from][to][id][session?][from_session?][action][reply][ref]
+        [v?][from][to][id][thread?][session?][from_session?][action][reply][ref?]
         [about?][claim?][finding?]
         """
+        sender = validate_envelope_token(self.sender, "sender")
+        recipient = validate_envelope_token(self.recipient, "recipient")
+        msg_id = validate_envelope_token(self.msg_id, "msg_id")
+        action = validate_envelope_token(self.action, "action")
+        if action not in {"do", "info"}:
+            raise EnvelopeError(f"Invalid action: {action!r}; must be 'do' or 'info'")
+        reply = validate_envelope_token(self.reply, "reply")
+        if reply not in {"yes", "no", "end"}:
+            raise EnvelopeError(f"Invalid reply: {reply!r}; must be 'yes', 'no', or 'end'")
+
         header = "[mesh]"
-        if self.version:
+        if self.version is not None:
             header += f"[v:{validate_envelope_token(self.version, 'version')}]"
-        header += (
-            f"[from:{self.sender}]"
-            f"[to:{self.recipient}]"
-            f"[id:{self.msg_id}]"
-        )
-        if self.session:
+        header += f"[from:{sender}][to:{recipient}][id:{msg_id}]"
+        if self.thread is not None:
+            header += f"[thread:{validate_envelope_token(self.thread, 'thread')}]"
+        if self.session is not None:
             header += f"[session:{validate_envelope_token(self.session, 'session')}]"
-        if self.from_session:
-            header += f"[from_session:{validate_envelope_token(self.from_session, 'from_session')}]"
-        header += (
-            f"[action:{self.action}]"
-            f"[reply:{self.reply}]"
-        )
-        if self.ref:
+        if self.from_session is not None:
+            header += (
+                f"[from_session:{validate_envelope_token(self.from_session, 'from_session')}]"
+            )
+        header += f"[action:{action}][reply:{reply}]"
+        if self.ref is not None:
             header += f"[ref:{validate_envelope_token(self.ref, 'ref')}]"
-        if self.about:
+        if self.about is not None:
             header += f"[about:{validate_about(self.about)}]"
-        if self.claim:
+        if self.claim is not None:
             header += f"[claim:{validate_claim(self.claim)}]"
-        if self.finding:
+        if self.finding is not None:
             header += f"[finding:{validate_finding(self.finding)}]"
         return f"{header} {self.body}"
 
@@ -242,45 +234,67 @@ def _parse_token_loop(text: str) -> tuple[dict[str, str], str]:
 
 
 def parse_envelope(text: str) -> MeshEnvelope:
-    """Parse a bracketed [mesh] envelope.
+    """Parse a bracketed [mesh] envelope using strict canonical N11 ordering.
 
     Missing action/reply default to the conservative values info/no.
-    Raises EnvelopeError for malformed envelopes.
-    Accepts tokens in ANY order (token-loop parser, 0.1.8).
+    Enforces strict canonical token order:
+    ``[v?][from][to][id][session?][from_session?][action?][reply?][ref?][about?][claim?][finding?]``.
+    ``[thread:]`` is whitelisted anywhere after ``[id:]`` (at most once) for
+    Hermes interop. Unknown, duplicate, empty, or out-of-position tokens raise
+    EnvelopeError.
     """
-    # Token-loop parser is the primary path (order-independent, 0.1.8).
-    # The regex fast-path would partially match a prefix of a non-canonical
-    # header and treat remaining tokens as body — so we always walk the loop.
     fields, body_text = _parse_token_loop(text)
     if not fields.get("from") or not fields.get("to") or not fields.get("id"):
         raise EnvelopeError("Malformed mesh envelope header")
     sender = validate_envelope_token(fields["from"], "sender")
     recipient = validate_envelope_token(fields["to"], "recipient")
     msg_id = validate_envelope_token(fields["id"], "msg_id")
-    action_raw = fields.get("action", "info")
-    reply_raw = fields.get("reply", "no")
+    action_raw = fields.get("action")
+    reply_raw = fields.get("reply")
     ref_raw = fields.get("ref")
     version_raw = fields.get("version")
     session_raw = fields.get("session")
     from_session_raw = fields.get("from_session")
+    thread_raw = fields.get("thread")
     about_raw = fields.get("about")
     claim_raw = fields.get("claim")
     finding_raw = fields.get("finding")
 
-    action_val = validate_envelope_token(action_raw or "info", "action")
+    action_val = (
+        validate_envelope_token(action_raw, "action")
+        if action_raw is not None
+        else "info"
+    )
     if action_val not in {"do", "info"}:
         raise EnvelopeError(f"Invalid action: {action_val!r}; must be 'do' or 'info'")
 
-    reply_val = validate_envelope_token(reply_raw or "no", "reply")
+    reply_val = (
+        validate_envelope_token(reply_raw, "reply")
+        if reply_raw is not None
+        else "no"
+    )
     if reply_val not in {"yes", "no", "end"}:
         raise EnvelopeError(f"Invalid reply: {reply_val!r}; must be 'yes', 'no', or 'end'")
 
-    ref = validate_envelope_token(ref_raw, "ref") if ref_raw else None
-    version = validate_envelope_token(version_raw, "version") if version_raw else None
-    session = validate_envelope_token(session_raw, "session") if session_raw else None
+    ref = validate_envelope_token(ref_raw, "ref") if ref_raw is not None else None
+    version = (
+        validate_envelope_token(version_raw, "version")
+        if version_raw is not None
+        else None
+    )
+    session = (
+        validate_envelope_token(session_raw, "session")
+        if session_raw is not None
+        else None
+    )
     from_session = (
         validate_envelope_token(from_session_raw, "from_session")
-        if from_session_raw
+        if from_session_raw is not None
+        else None
+    )
+    thread = (
+        validate_envelope_token(thread_raw, "thread")
+        if thread_raw is not None
         else None
     )
     about = validate_about(about_raw) if about_raw is not None else None
@@ -301,6 +315,7 @@ def parse_envelope(text: str) -> MeshEnvelope:
         about=about,
         claim=claim,
         finding=finding,
+        thread=thread,
     )
 
 
@@ -314,12 +329,12 @@ def parse_envelope_safe(text: str) -> MeshEnvelope | None:
 
 def strip_envelope(text: str) -> str:
     """Return the body text with the [mesh] header removed."""
-    m = _MESH_ENVELOPE_RE.match(text)
-    if not m:
+    env = parse_envelope_safe(text)
+    if env is None:
         return text
-    return text[m.end() :].lstrip()
+    return env.body
 
 
 def is_envelope(text: str) -> bool:
     """Return True if text starts with a valid [mesh] envelope header."""
-    return _MESH_ENVELOPE_RE.match(text) is not None
+    return parse_envelope_safe(text) is not None

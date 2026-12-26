@@ -4,6 +4,10 @@
     "text": "[from:hermes-0][to:diploid-0][id:msg-1][action:do][reply:yes] Hello"
   },
   {
+    "name": "leading whitespace before mesh prefix",
+    "text": "  [mesh][from:hermes-0][to:diploid-0][id:msg-1][action:do][reply:yes] Hello"
+  },
+  {
     "name": "empty to",
     "text": "[mesh][from:hermes-0][to:][id:msg-1][action:do][reply:yes] Hello"
   },
@@ -15,7 +19,6 @@
     "name": "invalid reply",
     "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:do][reply:maybe] Hello"
   },
-
   {
     "name": "whitespace in token",
     "text": "[mesh][from:hermes 0][to:diploid-0][id:msg-1][action:do][reply:yes] Hello"
@@ -23,5 +26,105 @@
   {
     "name": "special chars in token",
     "text": "[mesh][from:hermes/0][to:diploid-0][id:msg-1][action:do][reply:yes] Hello"
+  },
+  {
+    "name": "N11 out of order reply before action",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][reply:yes][action:do] Hello"
+  },
+  {
+    "name": "N11 out of order about before ref",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:info][reply:no][about:x.py@e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855][ref:r1] Hello"
+  },
+  {
+    "name": "N11 out of order thread before id",
+    "text": "[mesh][from:hermes-0][thread:t1][to:diploid-0][id:msg-1][action:do][reply:yes] Hello"
+  },
+  {
+    "name": "N11 duplicate reply token",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:do][reply:yes][reply:no] Hello"
+  },
+  {
+    "name": "N11 duplicate thread token",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][thread:t1][action:do][reply:yes][thread:t2] Hello"
+  },
+  {
+    "name": "N11 unknown token",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][weight:3][action:do][reply:yes] Hello"
+  },
+  {
+    "name": "N11 empty action",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:][reply:yes] Hello"
+  },
+  {
+    "name": "N11 empty reply",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:do][reply:] Hello"
+  },
+  {
+    "name": "N11 empty ref",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:do][reply:yes][ref:] Hello"
+  },
+  {
+    "name": "N11 empty version",
+    "text": "[mesh][v:][from:hermes-0][to:diploid-0][id:msg-1][action:do][reply:yes] Hello"
+  },
+  {
+    "name": "N11 empty session",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][session:][action:do][reply:yes] Hello"
+  },
+  {
+    "name": "N11 empty from_session",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][from_session:][action:do][reply:yes] Hello"
+  },
+  {
+    "name": "N11 empty thread",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][thread:][action:do][reply:yes] Hello"
+  },
+  {
+    "name": "N11 thread with space",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][thread:t 1][action:do][reply:yes] Hello"
+  },
+  {
+    "name": "N11 thread with newline",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][thread:t1\n][action:do][reply:yes] Hello"
+  },
+  {
+    "name": "N11 empty about",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:info][reply:no][about:] Hello"
+  },
+  {
+    "name": "N11 empty claim",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:info][reply:no][claim:] Hello"
+  },
+  {
+    "name": "N11 empty finding",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:info][reply:no][finding:] Hello"
+  },
+  {
+    "name": "about path traversal parent",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:info][reply:no][about:../secret.py@e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855] Hello"
+  },
+  {
+    "name": "about path traversal middle",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:info][reply:no][about:a/../b.py@e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855] Hello"
+  },
+  {
+    "name": "about backslash windows path",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:info][reply:no][about:dir\\file.py@e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855] Hello"
+  },
+  {
+    "name": "about double slash empty segment",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:info][reply:no][about:a//b.py@e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855] Hello"
+  },
+  {
+    "name": "about trailing slash",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:info][reply:no][about:a/b/@e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855] Hello"
+  },
+  {
+    "name": "about open bracket",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:info][reply:no][about:a[0].py@e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855] Hello"
+  },
+  {
+    "name": "about control character",
+    "text": "[mesh][from:hermes-0][to:diploid-0][id:msg-1][action:info][reply:no][about:a\u0007b.py@e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855] Hello"
   }
 ]

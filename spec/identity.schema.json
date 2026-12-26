@@ -21,7 +21,7 @@
     },
     "platform": {
       "type": "string",
-      "enum": ["hermes", "openclaw", "diploid"]
+      "enum": ["hermes", "openclaw", "diploid", "dsh"]
     },
     "allow_loopback": {
       "type": "boolean"
@@ -49,6 +49,9 @@
                 "type": "string"
               },
               "token": {
+                "type": "string"
+              },
+              "value": {
                 "type": "string"
               }
             },
