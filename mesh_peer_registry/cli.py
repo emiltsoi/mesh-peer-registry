@@ -33,7 +33,12 @@ def main() -> None:
     parser.add_argument(
         "--admin-token",
         default=None,
-        help="Admin token for /health and /metrics endpoints",
+        help="Admin token for /health, /metrics, and POST /peers/{name}/rotate",
+    )
+    parser.add_argument(
+        "--admin-token-file",
+        default=None,
+        help="Path to file containing the admin token for /health, /metrics, and POST /peers/{name}/rotate",
     )
     parser.add_argument(
         "--reaper-interval",
@@ -59,7 +64,21 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    if args.admin_token:
+    if bool(args.ssl_cert) != bool(args.ssl_key):
+        parser.error("--ssl-cert and --ssl-key must both be provided together")
+    if args.admin_token and args.admin_token_file:
+        parser.error("use either --admin-token or --admin-token-file, not both")
+
+    if args.admin_token_file:
+        try:
+            with open(os.path.expanduser(args.admin_token_file), encoding="utf-8") as fh:
+                token = fh.read().strip()
+        except OSError as exc:
+            parser.error(f"failed to read --admin-token-file: {exc}")
+        if not token:
+            parser.error("--admin-token-file is empty")
+        os.environ["MESH_REGISTRY_ADMIN_TOKEN"] = token
+    elif args.admin_token:
         os.environ["MESH_REGISTRY_ADMIN_TOKEN"] = args.admin_token
     if args.reaper_interval:
         os.environ["MESH_REGISTRY_REAPER_INTERVAL"] = str(args.reaper_interval)
@@ -77,3 +96,7 @@ def main() -> None:
         ssl_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
         ssl_context.load_cert_chain(args.ssl_cert, args.ssl_key)
     web.run_app(app, host=args.host, port=args.port, ssl_context=ssl_context)
+
+
+if __name__ == "__main__":
+    main()

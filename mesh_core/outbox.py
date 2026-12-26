@@ -5,15 +5,28 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - POSIX-only feature
+    fcntl = None  # type: ignore[assignment]
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - Windows-only feature
+    msvcrt = None  # type: ignore[assignment]
 
 from mesh_core.envelope import MeshEnvelope
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_OUTBOX_DIR = Path.home() / ".mesh" / "outbox"
+_MAX_LINE_BYTES = 1024 * 1024  # 1 MiB per JSONL line
+_APPEND_LOCK = threading.Lock()
 
 
 @dataclass
@@ -42,6 +55,22 @@ def _outbox_dir(outbox_dir: str | Path | None = None) -> Path:
     return DEFAULT_OUTBOX_DIR
 
 
+def _lock_fd(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    elif msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+
+
+def _unlock_fd(fd: int) -> None:
+    if fcntl is not None:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    elif msvcrt is not None:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
 def append(
     entry: OutboxEntry,
     outbox_dir: str | Path | None = None,
@@ -67,10 +96,27 @@ def append(
         },
         default=str,
     )
+    payload = (line + "\n").encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
     try:
-        with open(file, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-        file.chmod(0o600)
+        with _APPEND_LOCK:
+            fd = os.open(str(file), flags, 0o600)
+            locked = False
+            try:
+                _lock_fd(fd)
+                locked = True
+                os.lseek(fd, 0, os.SEEK_END)
+                with os.fdopen(fd, "ab", closefd=False) as f:
+                    f.write(payload)
+                    f.flush()
+                    os.fsync(fd)
+            finally:
+                if locked:
+                    try:
+                        _unlock_fd(fd)
+                    except OSError:
+                        pass
+                os.close(fd)
     except OSError as exc:
         logger.warning("[mesh] failed to append to outbox %s: %s", file, exc)
 
@@ -81,6 +127,8 @@ def list_entries(
     older_than: float | None = None,
 ) -> list[OutboxEntry]:
     """Read recent outbox entries, optionally filtering by age."""
+    if max_entries <= 0:
+        return []
     d = _outbox_dir(outbox_dir)
     if not d.is_dir():
         return []
@@ -90,33 +138,46 @@ def list_entries(
     files = sorted(d.glob("*.jsonl"), reverse=True)
     for file in files:
         try:
-            text = file.read_text(encoding="utf-8")
+            with open(file, encoding="utf-8", errors="replace") as f:
+                while True:
+                    raw_line = f.readline(_MAX_LINE_BYTES + 1)
+                    if not raw_line:
+                        break
+                    if len(raw_line) > _MAX_LINE_BYTES:
+                        if not raw_line.endswith("\n"):
+                            while True:
+                                chunk = f.readline(_MAX_LINE_BYTES)
+                                if not chunk or chunk.endswith("\n"):
+                                    break
+                        logger.warning("[mesh] skipping oversized outbox line in %s", file)
+                        continue
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    if older_than is not None and (now - data.get("ts", now)) <= older_than:
+                        continue
+                    entries.append(
+                        OutboxEntry(
+                            direction=data.get("direction", "send"),
+                            ts=data.get("ts", 0),
+                            peer=data.get("peer"),
+                            text=data.get("text"),
+                            envelope=data.get("envelope"),
+                            error=data.get("error"),
+                            status=data.get("status"),
+                            attempts=data.get("attempts", 0),
+                        )
+                    )
+                    if len(entries) >= max_entries:
+                        return entries
         except OSError:
             continue
-        for line in text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                data = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if older_than is not None and (now - data.get("ts", now)) <= older_than:
-                continue
-            entries.append(
-                OutboxEntry(
-                    direction=data.get("direction", "send"),
-                    ts=data.get("ts", 0),
-                    peer=data.get("peer"),
-                    text=data.get("text"),
-                    envelope=data.get("envelope"),
-                    error=data.get("error"),
-                    status=data.get("status"),
-                    attempts=data.get("attempts", 0),
-                )
-            )
-            if len(entries) >= max_entries:
-                return entries
     return entries
 
 
@@ -149,21 +210,26 @@ def append_send_failure(
     outbox_dir: str | Path | None = None,
 ) -> None:
     """Convenience helper for outbound send failures."""
+    envelope_data: dict[str, object] = {
+        "sender": envelope.sender,
+        "recipient": envelope.recipient,
+        "msg_id": envelope.msg_id,
+        "action": envelope.action,
+        "reply": envelope.reply,
+        "ref": envelope.ref,
+        "version": envelope.version,
+    }
+    for key in ("session", "from_session", "about", "claim", "finding"):
+        val = getattr(envelope, key, None)
+        if val is not None:
+            envelope_data[key] = val
     append(
         OutboxEntry(
             direction="send",
             ts=time.time(),
             peer=envelope.recipient,
             text=envelope.body,
-            envelope={
-                "sender": envelope.sender,
-                "recipient": envelope.recipient,
-                "msg_id": envelope.msg_id,
-                "action": envelope.action,
-                "reply": envelope.reply,
-                "ref": envelope.ref,
-                "version": envelope.version,
-            },
+            envelope=envelope_data,
             error=error,
             status=status,
             attempts=attempts,

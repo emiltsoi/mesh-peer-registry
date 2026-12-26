@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
+
 from mesh_core.config import MeshConfig
 from mesh_core.crypto import (
     generate_keypair,
@@ -20,7 +23,10 @@ from mesh_core.envelope import (
     parse_envelope,
     parse_envelope_safe,
     strip_envelope,
+    validate_about,
+    validate_claim,
     validate_envelope_token,
+    validate_finding,
 )
 from mesh_core.exceptions import (
     DeliveryFailed,
@@ -43,7 +49,10 @@ from mesh_core.registry import RegistryClient, RegistryClientError
 from mesh_core.replay import ReplayWindow
 from mesh_core.threads import clear, is_closed, list_closed, record
 
-__version__ = "0.1.0"
+try:
+    __version__ = _pkg_version("mesh-peer-registry")
+except PackageNotFoundError:
+    __version__ = "0.1.13"
 
 __all__ = [
     "DeliveryClient",
@@ -81,7 +90,10 @@ __all__ = [
     "sign_message",
     "spki_hash_from_cert",
     "strip_envelope",
+    "validate_about",
+    "validate_claim",
     "validate_envelope_token",
+    "validate_finding",
     "verify_json",
     "verify_message",
 ]

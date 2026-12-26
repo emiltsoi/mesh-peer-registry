@@ -5,6 +5,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import tempfile
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -58,6 +60,7 @@ class IdentityVault:
         self._cache_ttl = max(0.0, cache_ttl)
         self._cache_maxsize = max(1, cache_maxsize)
         self._cache: OrderedDict[Path, tuple[float, float | None, dict | None]] = OrderedDict()
+        self._cache_lock = threading.Lock()
 
     def _identity_file(self, name: str) -> Path:
         name = name.lower().strip()
@@ -101,17 +104,20 @@ class IdentityVault:
             return None
 
         # Resolve env vars in auth secrets.
-        for transport in raw.get("transports", {}).values():
-            if not isinstance(transport, dict):
-                continue
-            auth = transport.get("auth")
-            if isinstance(auth, dict):
-                for key in ("token", "public_key", "value"):
-                    if key in auth:
-                        try:
-                            auth[key] = self._resolve_env(auth[key])
-                        except RuntimeError as exc:
-                            logger.warning("Mesh identity: %s", exc)
+        transports = raw.get("transports") or {}
+        if isinstance(transports, dict):
+            for transport in transports.values():
+                if not isinstance(transport, dict):
+                    continue
+                auth = transport.get("auth")
+                if isinstance(auth, dict):
+                    for key in ("token", "public_key", "value"):
+                        if key in auth:
+                            try:
+                                auth[key] = self._resolve_env(auth[key])
+                            except RuntimeError as exc:
+                                logger.warning("Mesh identity: %s", exc)
+                                auth.pop(key, None)
         return raw
 
     def _load_with_cache(self, path: Path) -> dict | None:
@@ -120,20 +126,20 @@ class IdentityVault:
 
         now = time.monotonic()
         mtime = self._file_mtime(path)
-        cached = self._cache.get(path)
-
-        if cached is not None:
-            cached_time, cached_mtime, cached_data = cached
-            if (now - cached_time) < self._cache_ttl and cached_mtime == mtime:
-                self._cache.move_to_end(path)
-                return cached_data
+        with self._cache_lock:
+            cached = self._cache.get(path)
+            if cached is not None:
+                cached_time, cached_mtime, cached_data = cached
+                if (now - cached_time) < self._cache_ttl and cached_mtime == mtime:
+                    self._cache.move_to_end(path)
+                    return cached_data
 
         data = self._load_yaml(path)
-        self._cache[path] = (now, mtime, data)
-        self._cache.move_to_end(path)
-
-        while len(self._cache) > self._cache_maxsize:
-            self._cache.popitem(last=False)
+        with self._cache_lock:
+            self._cache[path] = (now, mtime, data)
+            self._cache.move_to_end(path)
+            while len(self._cache) > self._cache_maxsize:
+                self._cache.popitem(last=False)
 
         return data
 
@@ -203,12 +209,25 @@ class IdentityVault:
             path.parent.chmod(0o700)
         except OSError:
             pass
-        with open(path, "w", encoding="utf-8") as f:
-            yaml.safe_dump(data, f, sort_keys=False, allow_unicode=True)
+        fd, tmp = tempfile.mkstemp(
+            dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+        )
         try:
-            path.chmod(0o600)
-        except OSError:
-            pass
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                yaml.safe_dump(data, f, sort_keys=False, allow_unicode=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def save(self, name: str, identity: MeshIdentity) -> Path:
         """Write an identity.yaml for an agent."""
@@ -240,7 +259,8 @@ class IdentityVault:
         }
 
         self._save_yaml(path, data)
-        self._cache.pop(path, None)
+        with self._cache_lock:
+            self._cache.pop(path, None)
         return path
 
     def remove(self, name: str) -> None:
@@ -248,8 +268,10 @@ class IdentityVault:
         path = self._identity_file(name)
         if path.exists():
             path.unlink()
-        self._cache.pop(path, None)
+        with self._cache_lock:
+            self._cache.pop(path, None)
 
     def clear_cache(self) -> None:
         """Clear the identity cache."""
-        self._cache.clear()
+        with self._cache_lock:
+            self._cache.clear()

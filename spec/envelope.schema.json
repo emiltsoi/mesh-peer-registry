@@ -2,14 +2,14 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "$id": "https://emiltsoi.github.io/mesh-peer-registry/spec/envelope.schema.json",
   "title": "Mesh Envelope",
-  "description": "Schema for a bracketed [mesh] envelope header and body.",
+  "description": "Schema for a bracketed [mesh] envelope header and body (N11 strict canonical order).",
   "type": "object",
   "required": ["header"],
   "properties": {
     "header": {
       "type": "string",
-      "pattern": "^\\[mesh\\](?:\\[v:[A-Za-z0-9_.:-]{1,128}\\])?\\[from:[A-Za-z0-9_.:-]{1,128}\\]\\[to:[A-Za-z0-9_.:-]{1,128}\\]\\[id:[A-Za-z0-9_.:-]{1,128}\\](?:\\[action:(?:do|info)\\])?(?:\\[reply:(?:yes|no|end)\\])?(?:\\[ref:[A-Za-z0-9_.:-]{1,128}\\])?$",
-      "description": "The bracketed mesh envelope header. Missing action/reply default to info/no on receive."
+      "pattern": "^(?!.*\\[thread:.*\\[thread:)\\[mesh\\](?:\\[v:[A-Za-z0-9_.:-]{1,128}\\])?\\[from:[A-Za-z0-9_.:-]{1,128}\\]\\[to:[A-Za-z0-9_.:-]{1,128}\\]\\[id:[A-Za-z0-9_.:-]{1,128}\\](?:\\[thread:[A-Za-z0-9_.:-]{1,128}\\])?(?:\\[session:[A-Za-z0-9_.:-]{1,128}\\])?(?:\\[thread:[A-Za-z0-9_.:-]{1,128}\\])?(?:\\[from_session:[A-Za-z0-9_.:-]{1,128}\\])?(?:\\[thread:[A-Za-z0-9_.:-]{1,128}\\])?(?:\\[action:(?:do|info)\\])?(?:\\[thread:[A-Za-z0-9_.:-]{1,128}\\])?(?:\\[reply:(?:yes|no|end)\\])?(?:\\[thread:[A-Za-z0-9_.:-]{1,128}\\])?(?:\\[ref:[A-Za-z0-9_.:-]{1,128}\\])?(?:\\[thread:[A-Za-z0-9_.:-]{1,128}\\])?(?:\\[about:(?!/|~|[^\\]]*://|[A-Za-z][A-Za-z0-9+.-]*:|(?:[^\\]]*/)?\\.\\.(?:/|@[0-9a-f]{64}\\])|[^\\]]*//|[^\\]]*/@[0-9a-f]{64}\\])[^\\s\\]\\[\\\\\\u0000-\\u001f\\u007f]+@[0-9a-f]{64}\\])?(?:\\[thread:[A-Za-z0-9_.:-]{1,128}\\])?(?:\\[claim:C-[0-9a-f]{16}\\])?(?:\\[thread:[A-Za-z0-9_.:-]{1,128}\\])?(?:\\[finding:1\\])?(?:\\[thread:[A-Za-z0-9_.:-]{1,128}\\])?$",
+      "description": "The bracketed mesh envelope header in strict canonical N11 order. Missing action/reply default to info/no on receive. [thread:] is whitelisted anywhere after [id:] at most once."
     },
     "version": {
       "type": ["string", "null"],
@@ -27,6 +27,18 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
     },
+    "session": {
+      "type": ["string", "null"],
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+    },
+    "from_session": {
+      "type": ["string", "null"],
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+    },
+    "thread": {
+      "type": ["string", "null"],
+      "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+    },
     "action": {
       "type": "string",
       "enum": ["do", "info"]
@@ -38,6 +50,21 @@
     "ref": {
       "type": ["string", "null"],
       "pattern": "^[A-Za-z0-9_.:-]{1,128}$"
+    },
+    "about": {
+      "type": ["string", "null"],
+      "pattern": "^(?!/|~|.*://|[A-Za-z][A-Za-z0-9+.-]*:|(?:.*/)?\\.\\.(?:/|@[0-9a-f]{64}$)|.*//|.*/@[0-9a-f]{64}$)[^\\s\\]\\[\\\\\\u0000-\\u001f\\u007f]+@[0-9a-f]{64}$",
+      "description": "Optional standing/1 reference token: <repo-relative-path>@<64 lowercase hex sha256>."
+    },
+    "claim": {
+      "type": ["string", "null"],
+      "pattern": "^C-[0-9a-f]{16}$",
+      "description": "Optional standing/1 claim id: C-<16 lowercase hex>."
+    },
+    "finding": {
+      "type": ["string", "null"],
+      "pattern": "^1$",
+      "description": "Optional standing/1 finding flag: literal '1' only."
     },
     "body": {
       "type": "string",

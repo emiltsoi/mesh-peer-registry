@@ -17,14 +17,19 @@ try:
 except ImportError:  # pragma: no cover - POSIX-only feature
     fcntl = None  # type: ignore[assignment]
 
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - Windows-only feature
+    msvcrt = None  # type: ignore[assignment]
+
 from mesh_core.envelope import validate_envelope_token
+from mesh_core.exceptions import EnvelopeError
 
 logger = logging.getLogger(__name__)
 
-# In-memory locked-flag store. Fail-open: missing/corrupt registry disables enforcement.
-_LOCKED: set[str] = set()
-_LOADED: bool = False
-_MTIME: int | float | None = None
+# In-memory locked-flag store keyed by resolved registry path.
+# Fail-open: missing/corrupt registry disables enforcement without leaking across vaults.
+_CACHE: dict[Path, tuple[set[str], int | float | None]] = {}
 _WRITE_LOCK = threading.Lock()
 
 _DEFAULT_REGISTRY_NAME = "closed-threads.json"
@@ -60,50 +65,67 @@ def _registry_lock(path: Path):
     lock_path = _registry_lock_path(path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
-    with _WRITE_LOCK:
-        try:
+    locked = False
+    try:
+        with _WRITE_LOCK:
             if fcntl is not None:
                 fcntl.flock(fd, fcntl.LOCK_EX)
-            yield
-        finally:
-            if fcntl is not None:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            os.close(fd)
+                locked = True
+            elif msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                locked = True
+            try:
+                yield
+            finally:
+                if locked:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    elif msvcrt is not None:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
 
 
 def _hydrate(entries: list[dict], path: Path) -> None:
-    global _LOADED, _MTIME
-    _LOCKED.clear()
+    locked: set[str] = set()
     for entry in entries:
         if not isinstance(entry, dict):
             continue
         anchor = entry.get("anchor_task_id")
         if anchor:
             try:
-                _LOCKED.add(validate_envelope_token(anchor, "anchor"))
-            except ValueError:
-                pass
-    _LOADED = True
-    _MTIME = _registry_mtime(path)
+                locked.add(validate_envelope_token(anchor, "anchor"))
+            except (EnvelopeError, ValueError) as exc:
+                logger.warning(
+                    "[mesh] skipping invalid closed-threads anchor %r in %s: %s",
+                    anchor,
+                    path,
+                    exc,
+                )
+    _CACHE[path.resolve()] = (locked, _registry_mtime(path))
 
 
 def _read_entries_strict(path: Path) -> tuple[list[dict], bool]:
-    """Read registry entries, reporting corrupt/unreadable state.
+    """Read registry entries, reporting corrupt state.
 
     Returns ``(entries, failed)``. ``failed`` is True when the file exists but
-    could not be read as a valid JSON list.
+    cannot be decoded as a valid UTF-8 JSON list. Transient ``OSError`` read
+    errors propagate so callers never treat an I/O failure as corruption and
+    overwrite prior anchors.
     """
     if not path.exists():
         return [], False
     try:
         text = path.read_text(encoding="utf-8")
-    except (OSError, ValueError):
+    except UnicodeDecodeError:
         return [], True
     if not text.strip():
         return [], False
     try:
         data = json.loads(text)
-    except (OSError, json.JSONDecodeError):
+    except json.JSONDecodeError:
         return [], True
     if not isinstance(data, list):
         return [], True
@@ -174,15 +196,21 @@ def _load(path: Path) -> None:
 
 
 def _maybe_reload(path: Path) -> None:
-    if not _LOADED:
+    key = path.resolve()
+    entry = _CACHE.get(key)
+    if entry is None:
         _load(path)
         return
     mtime = _registry_mtime(path)
     if mtime is None:
-        # Registry disappeared; keep in-memory set and log.
-        logger.warning("[mesh] closed-threads registry file disappeared; keeping in-memory set")
+        if entry[0]:
+            # Registry disappeared; keep in-memory set and log.
+            logger.warning(
+                "[mesh] closed-threads registry file disappeared; keeping in-memory set"
+            )
         return
-    if _MTIME is not None and mtime == _MTIME:
+    _, cached_mtime = entry
+    if cached_mtime is not None and mtime == cached_mtime:
         return
     _load(path)
 
@@ -193,7 +221,8 @@ def is_closed(anchor: str, *, vault_path: str | Path | None = None) -> bool:
     try:
         with _registry_lock(path):
             _maybe_reload(path)
-            return _LOADED and anchor in _LOCKED
+            entry = _CACHE.get(path.resolve())
+            return entry is not None and anchor in entry[0]
     except (PermissionError, OSError) as exc:
         logger.warning(
             "[mesh] closed-threads registry UNAVAILABLE — enforcement disabled: %s (%s)",
@@ -243,15 +272,18 @@ def record(anchor: str, closed_by: str, *, vault_path: str | Path | None = None)
 def load(*, vault_path: str | Path | None = None) -> list[dict]:
     """Load registry entries from disk."""
     path = _registry_path(vault_path)
-    entries = _read_entries(path)
-    _hydrate(entries, path)
-    return entries
+    with _registry_lock(path):
+        entries = _read_entries(path)
+        _hydrate(entries, path)
+        return entries
 
 
 def list_closed(*, vault_path: str | Path | None = None) -> list[str]:
     path = _registry_path(vault_path)
-    _maybe_reload(path)
-    return sorted(_LOCKED)
+    with _registry_lock(path):
+        _maybe_reload(path)
+        entry = _CACHE.get(path.resolve())
+        return sorted(entry[0]) if entry is not None else []
 
 
 def clear(*, vault_path: str | Path | None = None) -> None:
@@ -262,7 +294,4 @@ def clear(*, vault_path: str | Path | None = None) -> None:
                 path.unlink()
             except OSError:
                 pass
-    _LOCKED.clear()
-    global _LOADED, _MTIME
-    _LOADED = False
-    _MTIME = None
+        _CACHE.pop(path.resolve(), None)

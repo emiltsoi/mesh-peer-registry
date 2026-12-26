@@ -85,8 +85,9 @@ For production, serve over HTTPS with `--ssl-cert` / `--ssl-key` and set `MESH_R
 | `--port` | `8646` | Bind port. |
 | `--store` | `~/.mesh/registry.sqlite` | SQLite store file path. |
 | `--reaper-interval` | `60.0` | Interval in seconds between TTL reaping passes. |
-| `--admin-token` | — | Token required for `/health` and `/metrics`. |
-| `--ssl-cert` / `--ssl-key` | — | Optional TLS certificate and key for HTTPS. |
+| `--admin-token` | — | Token required for `/health`, `/metrics`, and `POST /peers/{name}/rotate`. |
+| `--admin-token-file` | — | Read the admin token from a file (avoids exposing it in process argv). |
+| `--ssl-cert` / `--ssl-key` | — | Optional TLS certificate and key for HTTPS (both must be supplied together). |
 | `--behind-proxy` | `false` | Trust `X-Forwarded-Proto` and `X-Forwarded-For` from a reverse proxy. `X-Forwarded-For` is accepted only from `MESH_REGISTRY_TRUSTED_PROXY_CIDRS` (loopback by default). |
 | `--rate-limit` | `0` | Maximum registrations per IP per minute (`0` disables). |
 | `--hsts` | `false` | Emit `Strict-Transport-Security` for HTTPS responses. |
@@ -94,6 +95,7 @@ For production, serve over HTTPS with `--ssl-cert` / `--ssl-key` and set `MESH_R
 Environment variables mirror the flags and middleware settings:
 
 - `MESH_REGISTRY_ALLOW_INSECURE` — set to `1` to allow plain HTTP requests.
+- `MESH_REGISTRY_REQUIRE_REPLAY_HEADERS` — set to `1` to strictly require `X-Mesh-Timestamp` and `X-Mesh-Nonce` headers on `POST /register`, `DELETE /peers/{name}`, and `POST /peers/{name}/refresh` (rejecting legacy un-headered signatures with `400`).
 - `MESH_REGISTRY_ALLOW_CIDRS` — comma-separated source CIDRs beyond loopback that may use the registry. Entries must be exact networks; an entry with host bits set is rejected at startup.
 - `MESH_REGISTRY_BEHIND_PROXY` — set to `1` to enable proxy header handling.
 - `MESH_REGISTRY_TRUSTED_PROXY_CIDRS` — comma-separated proxy source CIDRs whose `X-Forwarded-For` header may be trusted (loopback only by default).
@@ -134,7 +136,28 @@ boundary.
 | `GET` | `/health` | Health check. Requires `X-Admin-Token` if `--admin-token` is set. |
 | `GET` | `/metrics` | Basic registry metrics. Requires `X-Admin-Token` if `--admin-token` is set. |
 
-All registration, refresh, and deregistration requests must include a valid Ed25519 signature in the `X-Mesh-Signature` header over the sorted JSON body (or the action payload for refresh/deregister).
+All registration, refresh, and deregistration requests must include a valid Ed25519 signature in the `X-Mesh-Signature` header.
+
+### Replay protection and domain separation (dual-mode rollout)
+
+Mutating endpoints (`POST /register`, `DELETE /peers/{name}`, and `POST /peers/{name}/refresh`) support replay protection with domain separation via `X-Mesh-Timestamp` (Unix epoch seconds) and `X-Mesh-Nonce` (1–128 printable non-whitespace ASCII characters):
+
+```json
+{
+  "_domain": "mesh-registry/v1",
+  "_method": "POST",
+  "_path": "/register",
+  "_ts": 1700000000,
+  "_nonce": "<hex-nonce>",
+  "payload": { ... }
+}
+```
+
+- When **both** headers are present, the server enforces timestamp skew (`<= 60s`, returning `401` outside the window), verifies the Ed25519 signature over the domain-separated object above, and atomically records `METHOD:PATH:nonce` in an app-scoped replay window (returning `409` on duplicate **after** signature verification so unauthenticated callers cannot pollute the cache).
+- When **only one** header is present, the server rejects the request with `400`.
+- When **neither** header is present (legacy rollout compatibility for non-Python harness plugins such as `openclaw-mesh` and `dsh-fleet-mesh`), the server falls back to verifying the signature over the raw `payload` unless `MESH_REGISTRY_REQUIRE_REPLAY_HEADERS=1` is set (in which case it refuses with `400`).
+
+`RegistryClient` always sends `X-Mesh-Timestamp` and `X-Mesh-Nonce` using this envelope. **Deployment note:** flip `MESH_REGISTRY_REQUIRE_REPLAY_HEADERS=1` on the registry server once all 4 harness plugins (`hermes-mesh`, `openclaw-mesh`, `diploid-mesh`, and `dsh-fleet-mesh`) have adopted the headers.
 
 ## Python client
 
