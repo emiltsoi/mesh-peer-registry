@@ -18,14 +18,15 @@ from pathlib import Path
 from typing import ClassVar
 from unittest.mock import patch
 
-import mesh_core.delivery as delivery_mod
-import mesh_core.dsn as dsn_mod
-import mesh_core.registry as registry_mod
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
+
+import mesh_core.delivery as delivery_mod
+import mesh_core.dsn as dsn_mod
+import mesh_core.registry as registry_mod
 from mesh_core.crypto import (
     _load_public_key,
     canonicalize_json,
@@ -65,7 +66,7 @@ def _generate_self_signed_cert(
 ) -> tuple[Path, Path, str]:
     """Generate a self-signed TLS cert/key pair and return (cert_path, key_path, spki_sha256)."""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    now = datetime.datetime.now(datetime.timezone.utc)  # noqa: UP017
+    now = datetime.datetime.now(datetime.timezone.utc)
     subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, dns_name)])
     san = x509.SubjectAlternativeName(
         [
@@ -384,13 +385,26 @@ def test_pinning_ssl_context_validation_and_end_to_end(tmp_path: Path) -> None:
     private, public = generate_keypair()
 
     class PeersHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
         def do_GET(self):
             payload = json.dumps({"peers": []}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(payload)
+            self.wfile.flush()
+
+        def finish(self):
+            super().finish()
+            # Give Windows loopback TLS 1.3 peer a chance to close cleanly before TCP close.
+            try:
+                self.connection.settimeout(0.5)
+                self.connection.recv(1)
+            except OSError:
+                pass
 
         def log_message(self, format, *args):
             pass

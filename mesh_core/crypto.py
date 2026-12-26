@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import tempfile
 from pathlib import Path
 
 from cryptography import x509
@@ -89,20 +90,34 @@ def load_or_generate_keypair(
         return private_pem, public_from_private(private_pem)
 
     private_pem, public_pem = generate_keypair()
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
     try:
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        existing_pem = path.read_text(encoding="utf-8")
-        return existing_pem, public_from_private(existing_pem)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(private_pem)
-    except BaseException:
         try:
-            path.unlink(missing_ok=True)
+            os.chmod(tmp_name, 0o600)
         except OSError:
             pass
-        raise
+        with os.fdopen(tmp_fd, "w", encoding="utf-8") as fh:
+            fh.write(private_pem)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        try:
+            os.link(str(tmp_path), str(path))
+        except FileExistsError:
+            existing_pem = path.read_text(encoding="utf-8")
+            return existing_pem, public_from_private(existing_pem)
+        except OSError:
+            os.replace(str(tmp_path), str(path))
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
     try:
         path.chmod(0o600)
     except OSError:

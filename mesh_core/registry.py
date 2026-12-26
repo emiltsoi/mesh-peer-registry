@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import http.client
 import json
 import os
 import re
@@ -127,58 +128,75 @@ class RegistryClient:
             data = json.dumps(payload, sort_keys=True).encode("utf-8")
             headers["Content-Type"] = "application/json"
 
-        if signature_payload is not None:
-            ts = int(time.time())
-            nonce = secrets.token_hex(16)
-            signed_path = urllib.parse.unquote(path.split("?", 1)[0])
-            envelope = {
-                "_domain": "mesh-registry/v1",
-                "_method": method.upper(),
-                "_path": signed_path,
-                "_ts": ts,
-                "_nonce": nonce,
-                "payload": signature_payload,
-            }
-            sig = sign_json(self.private_key_pem, envelope)
-            headers["X-Mesh-Signature"] = sig
-            headers["X-Mesh-Timestamp"] = str(ts)
-            headers["X-Mesh-Nonce"] = nonce
-
-        req = urllib.request.Request(
-            url, data=data, headers=headers, method=method
+        # Idempotent registry operations can safely retry once on a transient
+        # pre-response connection reset (e.g., Windows loopback WinError 10054
+        # when urllib sends Connection: close).
+        can_retry = (
+            method.upper() == "GET"
+            or path.split("?", 1)[0] == "/register"
+            or path.split("?", 1)[0].endswith("/refresh")
         )
+        max_attempts = 2 if can_retry else 1
         handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
         if self._context is not None:
             handlers.append(urllib.request.HTTPSHandler(context=self._context))
         opener = urllib.request.build_opener(*handlers)
-        try:
-            with opener.open(req, timeout=self.timeout) as resp:
-                raw = resp.read(MAX_REGISTRY_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_REGISTRY_RESPONSE_BYTES:
+
+        for attempt in range(max_attempts):
+            req_headers = dict(headers)
+            if signature_payload is not None:
+                ts = int(time.time())
+                nonce = secrets.token_hex(16)
+                signed_path = urllib.parse.unquote(path.split("?", 1)[0])
+                envelope = {
+                    "_domain": "mesh-registry/v1",
+                    "_method": method.upper(),
+                    "_path": signed_path,
+                    "_ts": ts,
+                    "_nonce": nonce,
+                    "payload": signature_payload,
+                }
+                sig = sign_json(self.private_key_pem, envelope)
+                req_headers["X-Mesh-Signature"] = sig
+                req_headers["X-Mesh-Timestamp"] = str(ts)
+                req_headers["X-Mesh-Nonce"] = nonce
+
+            req = urllib.request.Request(
+                url, data=data, headers=req_headers, method=method
+            )
+            try:
+                with opener.open(req, timeout=self.timeout) as resp:
+                    raw = resp.read(MAX_REGISTRY_RESPONSE_BYTES + 1)
+                    if len(raw) > MAX_REGISTRY_RESPONSE_BYTES:
+                        raise RegistryClientError(
+                            status=0,
+                            message=(
+                                f"registry response exceeded maximum size of "
+                                f"{MAX_REGISTRY_RESPONSE_BYTES} bytes"
+                            ),
+                        )
+                    return json.loads(raw.decode("utf-8"))
+            except (ConnectionResetError, http.client.RemoteDisconnected):
+                if attempt + 1 < max_attempts:
+                    continue
+                raise
+            except urllib.error.HTTPError as exc:
+                raw_err = exc.read(MAX_REGISTRY_RESPONSE_BYTES + 1)
+                if len(raw_err) > MAX_REGISTRY_RESPONSE_BYTES:
                     raise RegistryClientError(
-                        status=0,
+                        status=exc.code,
                         message=(
-                            f"registry response exceeded maximum size of "
+                            f"registry error response exceeded maximum size of "
                             f"{MAX_REGISTRY_RESPONSE_BYTES} bytes"
                         ),
-                    )
-                return json.loads(raw.decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            raw_err = exc.read(MAX_REGISTRY_RESPONSE_BYTES + 1)
-            if len(raw_err) > MAX_REGISTRY_RESPONSE_BYTES:
-                raise RegistryClientError(
-                    status=exc.code,
-                    message=(
-                        f"registry error response exceeded maximum size of "
-                        f"{MAX_REGISTRY_RESPONSE_BYTES} bytes"
-                    ),
-                ) from exc
-            body = raw_err.decode("utf-8", errors="replace")
-            try:
-                detail = json.loads(body)
-            except json.JSONDecodeError:
-                detail = body
-            raise RegistryClientError(status=exc.code, message=detail) from exc
+                    ) from exc
+                body = raw_err.decode("utf-8", errors="replace")
+                try:
+                    detail = json.loads(body)
+                except json.JSONDecodeError:
+                    detail = body
+                raise RegistryClientError(status=exc.code, message=detail) from exc
+        raise RegistryClientError(status=0, message="registry request failed")
 
     def register(
         self,
