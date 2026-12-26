@@ -6,7 +6,9 @@ import hmac
 import json
 import os
 import re
+import secrets
 import ssl
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -126,8 +128,21 @@ class RegistryClient:
             headers["Content-Type"] = "application/json"
 
         if signature_payload is not None:
-            sig = sign_json(self.private_key_pem, signature_payload)
+            ts = int(time.time())
+            nonce = secrets.token_hex(16)
+            signed_path = urllib.parse.unquote(path.split("?", 1)[0])
+            envelope = {
+                "_domain": "mesh-registry/v1",
+                "_method": method.upper(),
+                "_path": signed_path,
+                "_ts": ts,
+                "_nonce": nonce,
+                "payload": signature_payload,
+            }
+            sig = sign_json(self.private_key_pem, envelope)
             headers["X-Mesh-Signature"] = sig
+            headers["X-Mesh-Timestamp"] = str(ts)
+            headers["X-Mesh-Nonce"] = nonce
 
         req = urllib.request.Request(
             url, data=data, headers=headers, method=method

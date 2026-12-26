@@ -10,11 +10,29 @@ Behaviour was always correct; the resource was leaking.
 from __future__ import annotations
 
 import os
+import sys
 
 from mesh_peer_registry.store import SqliteStore
 
 
 def _open_fds() -> int:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.GetProcessHandleCount.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.GetProcessHandleCount.restype = wintypes.BOOL
+        count = wintypes.DWORD(0)
+        if not kernel32.GetProcessHandleCount(
+            kernel32.GetCurrentProcess(), ctypes.byref(count)
+        ):
+            return -1
+        return int(count.value)
     for d in ("/proc/self/fd", "/dev/fd"):
         if os.path.isdir(d):
             return len(os.listdir(d))

@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import ipaddress
 import json
 import logging
 import os
 import re
+import secrets
 import sqlite3
 import time
 from pathlib import Path
@@ -16,6 +18,7 @@ from aiohttp import web
 from cryptography.hazmat.primitives import serialization
 
 from mesh_core.crypto import _load_public_key
+from mesh_core.replay import ReplayWindow
 
 from .crypto import verify_json
 from .models import PeerInfo
@@ -26,19 +29,116 @@ __all__ = ["create_app"]
 logger = logging.getLogger(__name__)
 
 AppKeyStore = web.AppKey("store", SqliteStore)
+AppKeyReplay = web.AppKey("replay", ReplayWindow)
+AppKeyAdminFail = web.AppKey("admin_fail", dict)
 
 REGISTRY_FIELDS = {"name", "url", "public_key", "role", "description", "ttl"}
 REQUIRED_FIELDS = {"name", "url", "public_key"}
 
+REPLAY_DOMAIN = "mesh-registry/v1"
+MAX_REPLAY_SKEW_SECONDS = 60
+MAX_LIST_LIMIT = 500
+MAX_URL_LENGTH = 2048
+MAX_ROLE_LENGTH = 64
+MAX_DESCRIPTION_LENGTH = 1024
+MAX_TTL_SECONDS = 31_536_000
+
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_TS_RE = re.compile(r"^-?\d+$")
 
 _rate_limit_state: dict[str, tuple[int, float]] = {}
 _RATE_LIMIT_WINDOW_SECONDS = 60
 _RATE_LIMIT_MAX_KEYS = 10_000
 
+_ADMIN_FAIL_LIMIT = 20
+_ADMIN_FAIL_WINDOW_SECONDS = 60
+_ADMIN_FAIL_MAX_KEYS = 10_000
+
 
 def _admin_token() -> str:
     return os.getenv("MESH_REGISTRY_ADMIN_TOKEN", "")
+
+
+def _require_replay_headers() -> bool:
+    return os.getenv("MESH_REGISTRY_REQUIRE_REPLAY_HEADERS", "").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+
+
+def _domain_signed_payload(
+    method: str, path: str, ts_int: int, nonce: str, payload: dict
+) -> dict:
+    return {
+        "_domain": REPLAY_DOMAIN,
+        "_method": method.upper(),
+        "_path": path,
+        "_ts": ts_int,
+        "_nonce": nonce,
+        "payload": payload,
+    }
+
+
+def _parse_replay_headers(
+    request: web.Request,
+) -> tuple[int | None, str | None, web.Response | None]:
+    """Validate optional X-Mesh-Timestamp / X-Mesh-Nonce replay headers.
+
+    Returns ``(ts_int, nonce, error_response)``. In legacy mode (neither header
+    present and ``MESH_REGISTRY_REQUIRE_REPLAY_HEADERS`` unset) returns
+    ``(None, None, None)``.
+    """
+    has_ts = "X-Mesh-Timestamp" in request.headers
+    has_nonce = "X-Mesh-Nonce" in request.headers
+    if has_ts != has_nonce:
+        return (
+            None,
+            None,
+            web.json_response(
+                {"error": "both X-Mesh-Timestamp and X-Mesh-Nonce are required together"},
+                status=400,
+            ),
+        )
+    if not has_ts and not has_nonce:
+        if _require_replay_headers():
+            return (
+                None,
+                None,
+                web.json_response(
+                    {"error": "X-Mesh-Timestamp and X-Mesh-Nonce headers are required"},
+                    status=400,
+                ),
+            )
+        return None, None, None
+
+    ts_raw = request.headers.get("X-Mesh-Timestamp", "").strip()
+    if not _TS_RE.fullmatch(ts_raw):
+        return (
+            None,
+            None,
+            web.json_response({"error": "invalid X-Mesh-Timestamp"}, status=400),
+        )
+    ts_int = int(ts_raw)
+    if abs(time.time() - ts_int) > MAX_REPLAY_SKEW_SECONDS:
+        return (
+            None,
+            None,
+            web.json_response(
+                {"error": "request timestamp out of window"}, status=401
+            ),
+        )
+
+    nonce = request.headers.get("X-Mesh-Nonce", "")
+    if not (1 <= len(nonce) <= 128) or not all(
+        0x21 <= ord(ch) <= 0x7E for ch in nonce
+    ):
+        return (
+            None,
+            None,
+            web.json_response({"error": "invalid X-Mesh-Nonce"}, status=400),
+        )
+    return ts_int, nonce, None
 
 
 # ── source-address allowlist (2026-12-08) ──────────────────────────────────────
@@ -216,17 +316,67 @@ def _request_peer_ip(request: web.Request) -> str | None:
 
 
 
-def _validate_name(name: str) -> bool:
-    return bool(name and _NAME_RE.match(name))
+def _forwarded_proto(headers) -> str | None:
+    """Return the rightmost X-Forwarded-Proto value lowercased, or None.
+
+    Reads every X-Forwarded-Proto header line in wire order (mirroring
+    `_forwarded_for_values`). Empty entries poison the chain and return None.
+    """
+    if hasattr(headers, "getall"):
+        values = list(headers.getall("X-Forwarded-Proto", []))
+    else:
+        value = headers.get("X-Forwarded-Proto")
+        values = [] if value is None else [value]
+    if not values:
+        return None
+    entries: list[str] = []
+    for value in values:
+        entries.extend(part.strip() for part in value.split(","))
+    if not entries or any(not entry for entry in entries):
+        return None
+    return entries[-1].lower()
 
 
-def _validate_url(url: str) -> bool:
-    parsed = urlparse(url)
-    return parsed.scheme in ("http", "https") and bool(parsed.netloc)
+def _validate_name(name: object) -> bool:
+    return isinstance(name, str) and bool(_NAME_RE.fullmatch(name))
 
 
-def _validate_public_key(public_key: str) -> bool:
-    return _public_key_material(public_key) is not None
+def _validate_url(url: object) -> bool:
+    if not isinstance(url, str) or not (0 < len(url) <= MAX_URL_LENGTH):
+        return False
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in url):
+        return False
+    if "#" in url:
+        return False
+    try:
+        parsed = urlparse(url)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    return not parsed.fragment
+
+
+def _canonicalize_public_key(public_key: object) -> str | None:
+    if not isinstance(public_key, str):
+        return None
+    try:
+        key = _load_public_key(public_key)
+    except (TypeError, ValueError):
+        return None
+    return key.public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    ).decode("ascii")
+
+
+def _validate_public_key(public_key: object) -> bool:
+    return _canonicalize_public_key(public_key) is not None
 
 
 def _public_key_material(public_key: str) -> bytes | None:
@@ -251,9 +401,17 @@ def _same_public_key_material(first: str, second: str) -> bool:
 
 async def _json_body(request: web.Request) -> dict:
     try:
-        return await request.json()
-    except json.JSONDecodeError:
-        raise web.HTTPBadRequest(text='{"error": "invalid json"}')
+        body = await request.json()
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        raise web.HTTPBadRequest(
+            text='{"error": "invalid json"}', content_type="application/json"
+        )
+    if not isinstance(body, dict):
+        raise web.HTTPBadRequest(
+            text='{"error": "JSON body must be an object"}',
+            content_type="application/json",
+        )
+    return body
 
 
 async def register(request: web.Request) -> web.Response:
@@ -264,12 +422,33 @@ async def register(request: web.Request) -> web.Response:
             {"error": f"missing fields: {sorted(missing)}"}, status=400
         )
 
-    if not _validate_name(body.get("name", "")):
+    if not _validate_name(body.get("name")):
         return web.json_response({"error": "invalid name"}, status=400)
-    if not _validate_url(body.get("url", "")):
+    if not _validate_url(body.get("url")):
         return web.json_response({"error": "invalid url"}, status=400)
-    if not _validate_public_key(body.get("public_key", "")):
+    canonical_key = _canonicalize_public_key(body.get("public_key"))
+    if canonical_key is None:
         return web.json_response({"error": "invalid public_key"}, status=400)
+
+    if "role" in body and (
+        not isinstance(body["role"], str) or len(body["role"]) > MAX_ROLE_LENGTH
+    ):
+        return web.json_response({"error": "invalid role"}, status=400)
+    if "description" in body and (
+        not isinstance(body["description"], str)
+        or len(body["description"]) > MAX_DESCRIPTION_LENGTH
+    ):
+        return web.json_response({"error": "invalid description"}, status=400)
+    if "ttl" in body and (
+        isinstance(body["ttl"], bool)
+        or not isinstance(body["ttl"], int)
+        or not (0 <= body["ttl"] <= MAX_TTL_SECONDS)
+    ):
+        return web.json_response({"error": "invalid ttl"}, status=400)
+
+    ts_int, nonce, replay_err = _parse_replay_headers(request)
+    if replay_err is not None:
+        return replay_err
 
     sig = request.headers.get("X-Mesh-Signature", "")
     if not sig:
@@ -279,6 +458,11 @@ async def register(request: web.Request) -> web.Response:
 
     payload = {k: body[k] for k in REGISTRY_FIELDS if k in body}
     public_key = body["public_key"]
+    signed_obj = (
+        _domain_signed_payload(request.method, request.path, ts_int, nonce, payload)
+        if ts_int is not None and nonce is not None
+        else payload
+    )
 
     store: SqliteStore = request.app[AppKeyStore]
 
@@ -306,13 +490,14 @@ async def register(request: web.Request) -> web.Response:
         existing.public_key, public_key
     )
 
-    sig_ok = verify_json(public_key, payload, sig) or (
-        key_changed and verify_json(existing.public_key, payload, sig)
+    submitted_sig_ok = verify_json(public_key, signed_obj, sig)
+    sig_ok = submitted_sig_ok or (
+        key_changed and verify_json(existing.public_key, signed_obj, sig)
     )
     if not sig_ok:
         return web.json_response({"error": "invalid signature"}, status=401)
 
-    if key_changed and verify_json(public_key, payload, sig):
+    if key_changed and submitted_sig_ok:
         # The key changed and the signature is from the NEW key only: that is a
         # submission, not a rotation. Rotation must be authorised by the old key.
         logger.warning(
@@ -327,18 +512,60 @@ async def register(request: web.Request) -> web.Response:
             status=409,
         )
 
-    store.put(PeerInfo(**payload))
+    if ts_int is not None and nonce is not None:
+        replay_key = f"{request.method.upper()}:{request.path}:{nonce}"
+        if request.app[AppKeyReplay].check_and_add(replay_key):
+            return web.json_response({"error": "replayed request"}, status=409)
+
+    stored_payload = dict(payload)
+    stored_payload["public_key"] = canonical_key
+    ok, _current = store.put_pinned(
+        PeerInfo(**stored_payload),
+        expected_public_key=existing.public_key if (key_changed and existing is not None) else None,
+        allow_key_change=key_changed,
+        key_eq=_same_public_key_material,
+    )
+    if not ok:
+        logger.warning(
+            "refused concurrent unauthorised key change for name=%s",
+            payload["name"],
+        )
+        return web.json_response(
+            {
+                "error": "public_key change requires a signature from the key on record",
+                "name": payload["name"],
+            },
+            status=409,
+        )
     logger.info("registered peer name=%s url=%s", payload["name"], payload["url"])
-    return web.json_response({"ok": True, "peer": payload})
+    return web.json_response({"ok": True, "peer": stored_payload})
 
 
 async def list_peers(request: web.Request) -> web.Response:
     store: SqliteStore = request.app[AppKeyStore]
-    try:
-        limit = max(0, int(request.query.get("limit", 0)))
-        offset = max(0, int(request.query.get("offset", 0)))
-    except ValueError:
-        limit, offset = 0, 0
+    raw_limit = request.query.get("limit")
+    if raw_limit is None or raw_limit == "":
+        limit = MAX_LIST_LIMIT
+    else:
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            return web.json_response({"error": "invalid limit"}, status=400)
+        if limit < 0:
+            return web.json_response({"error": "invalid limit"}, status=400)
+        limit = min(limit, MAX_LIST_LIMIT) if limit > 0 else MAX_LIST_LIMIT
+
+    raw_offset = request.query.get("offset")
+    if raw_offset is None or raw_offset == "":
+        offset = 0
+    else:
+        try:
+            offset = int(raw_offset)
+        except ValueError:
+            return web.json_response({"error": "invalid offset"}, status=400)
+        if offset < 0:
+            return web.json_response({"error": "invalid offset"}, status=400)
+
     role = request.query.get("role") or None
     peers = store.list(role=role, limit=limit, offset=offset)
     total = store.count(role=role)
@@ -361,6 +588,10 @@ async def get_peer(request: web.Request) -> web.Response:
 
 async def delete_peer(request: web.Request) -> web.Response:
     name = request.match_info["name"]
+    ts_int, nonce, replay_err = _parse_replay_headers(request)
+    if replay_err is not None:
+        return replay_err
+
     sig = request.headers.get("X-Mesh-Signature", "")
     if not sig:
         return web.json_response(
@@ -373,8 +604,18 @@ async def delete_peer(request: web.Request) -> web.Response:
         return web.json_response({"error": "not found"}, status=404)
 
     sig_payload = {"name": name, "action": "deregister"}
-    if not verify_json(peer.public_key, sig_payload, sig):
+    signed_obj = (
+        _domain_signed_payload(request.method, request.path, ts_int, nonce, sig_payload)
+        if ts_int is not None and nonce is not None
+        else sig_payload
+    )
+    if not verify_json(peer.public_key, signed_obj, sig):
         return web.json_response({"error": "invalid signature"}, status=401)
+
+    if ts_int is not None and nonce is not None:
+        replay_key = f"{request.method.upper()}:{request.path}:{nonce}"
+        if request.app[AppKeyReplay].check_and_add(replay_key):
+            return web.json_response({"error": "replayed request"}, status=409)
 
     store.delete(name)
     logger.info("deregistered peer name=%s", name)
@@ -398,30 +639,23 @@ async def rotate_peer(request: web.Request) -> web.Response:
     a different name. Comparison uses `secrets.compare_digest` so the check does
     not leak the token through timing.
     """
-    import secrets as _secrets
-
-    expected = _admin_token()
-    if not expected:
-        logger.error("rotate refused for name=%s: no MESH_REGISTRY_ADMIN_TOKEN configured", request.match_info.get("name"))
-        return web.json_response(
-            {"error": "rotation is not configured on this registry (no admin token)"},
-            status=503,
-        )
-    supplied = request.headers.get("X-Admin-Token", "")
-    if not supplied or not _secrets.compare_digest(supplied, expected):
-        logger.warning("rotate refused: bad admin token")
-        return web.json_response({"error": "unauthorized"}, status=401)
+    auth_err = _check_admin_token(request, require_configured=True)
+    if auth_err is not None:
+        return auth_err
 
     try:
         body = await request.json()
-    except (ValueError, json.JSONDecodeError):  # malformed body, not a broad catch
+    except (UnicodeDecodeError, ValueError, json.JSONDecodeError):
         return web.json_response({"error": "invalid JSON body"}, status=400)
+    if not isinstance(body, dict):
+        return web.json_response({"error": "JSON body must be an object"}, status=400)
 
     name = request.match_info["name"]
     new_key = body.get("public_key")
     if not isinstance(new_key, str) or not new_key.strip():
         return web.json_response({"error": "body must carry public_key"}, status=400)
-    if not _validate_public_key(new_key):
+    canonical_new_key = _canonicalize_public_key(new_key)
+    if canonical_new_key is None:
         return web.json_response({"error": "invalid public_key"}, status=400)
 
     store: SqliteStore = request.app[AppKeyStore]
@@ -429,7 +663,7 @@ async def rotate_peer(request: web.Request) -> web.Response:
     if not peer:
         return web.json_response({"error": "not found"}, status=404)
 
-    if peer.public_key == new_key:
+    if _same_public_key_material(peer.public_key, canonical_new_key):
         return web.json_response(
             {"ok": True, "name": name, "note": "key unchanged"}, status=200
         )
@@ -437,7 +671,7 @@ async def rotate_peer(request: web.Request) -> web.Response:
     updated = PeerInfo(
         name=peer.name,
         url=peer.url,
-        public_key=new_key,
+        public_key=canonical_new_key,
         role=peer.role,
         description=peer.description,
         ttl=peer.ttl,
@@ -447,21 +681,23 @@ async def rotate_peer(request: web.Request) -> web.Response:
         "ADMIN KEY ROTATION name=%s (old key fingerprint %s -> new %s)",
         name,
         _fingerprint(peer.public_key),
-        _fingerprint(new_key),
+        _fingerprint(canonical_new_key),
     )
     return web.json_response({"ok": True, "name": name, "rotated": True})
 
 
 def _fingerprint(pem: str) -> str:
     """Short, non-reversible fingerprint for the log — never log a full key."""
-    import hashlib
-
     return hashlib.sha256(pem.encode()).hexdigest()[:12]
 
 
 async def refresh_peer(request: web.Request) -> web.Response:
     """Refresh last_seen for a peer (prevents TTL expiry)."""
     name = request.match_info["name"]
+    ts_int, nonce, replay_err = _parse_replay_headers(request)
+    if replay_err is not None:
+        return replay_err
+
     sig = request.headers.get("X-Mesh-Signature", "")
     if not sig:
         return web.json_response(
@@ -474,8 +710,18 @@ async def refresh_peer(request: web.Request) -> web.Response:
         return web.json_response({"error": "not found"}, status=404)
 
     sig_payload = {"name": name, "action": "refresh"}
-    if not verify_json(peer.public_key, sig_payload, sig):
+    signed_obj = (
+        _domain_signed_payload(request.method, request.path, ts_int, nonce, sig_payload)
+        if ts_int is not None and nonce is not None
+        else sig_payload
+    )
+    if not verify_json(peer.public_key, signed_obj, sig):
         return web.json_response({"error": "invalid signature"}, status=401)
+
+    if ts_int is not None and nonce is not None:
+        replay_key = f"{request.method.upper()}:{request.path}:{nonce}"
+        if request.app[AppKeyReplay].check_and_add(replay_key):
+            return web.json_response({"error": "replayed request"}, status=409)
 
     store.touch(name)
     logger.info("refreshed peer name=%s", name)
@@ -513,13 +759,77 @@ async def _reaper_context(app: web.Application):
         pass
 
 
+def _admin_token_matches(supplied: str, expected: str) -> bool:
+    if not supplied or not expected:
+        return False
+    return secrets.compare_digest(
+        supplied.encode("utf-8"), expected.encode("utf-8")
+    )
+
+
+def _prune_bounded_window(
+    state: dict[str, tuple[int, float]],
+    now: float,
+    window_seconds: int,
+    max_keys: int,
+) -> None:
+    expired = [
+        key for key, (_count, window) in state.items() if now - window > window_seconds
+    ]
+    for key in expired:
+        del state[key]
+    while len(state) >= max(1, max_keys):
+        oldest = next(iter(state))
+        del state[oldest]
+
+
+def _check_admin_token(
+    request: web.Request, *, require_configured: bool
+) -> web.Response | None:
+    """Validate X-Admin-Token with constant-time compare and failed-attempt throttling."""
+    expected = _admin_token()
+    if not expected:
+        if require_configured:
+            logger.error(
+                "rotate refused for name=%s: no MESH_REGISTRY_ADMIN_TOKEN configured",
+                request.match_info.get("name"),
+            )
+            return web.json_response(
+                {"error": "rotation is not configured on this registry (no admin token)"},
+                status=503,
+            )
+        return None
+
+    fail_state: dict[str, tuple[int, float]] = request.app[AppKeyAdminFail]
+    key = _rate_limit_key(request) or "unknown"
+    now = time.time()
+    count, window = fail_state.get(key, (0, 0.0))
+    if now - window > _ADMIN_FAIL_WINDOW_SECONDS:
+        count, window = 0, now
+    if count >= _ADMIN_FAIL_LIMIT:
+        logger.warning("admin token rate limit exceeded for %s", key)
+        return web.json_response(
+            {"error": "too many failed authentication attempts"}, status=429
+        )
+
+    supplied = request.headers.get("X-Admin-Token", "")
+    if not _admin_token_matches(supplied, expected):
+        if key not in fail_state:
+            _prune_bounded_window(
+                fail_state, now, _ADMIN_FAIL_WINDOW_SECONDS, _ADMIN_FAIL_MAX_KEYS
+            )
+        fail_state[key] = (count + 1, window)
+        logger.warning("admin auth refused for %s on %s", key, request.path)
+        return web.json_response({"error": "unauthorized"}, status=401)
+    return None
+
+
 @web.middleware
 async def admin_token_middleware(request: web.Request, handler):
     if request.path in ("/health", "/metrics"):
-        token = request.headers.get("X-Admin-Token", "")
-        expected = _admin_token()
-        if expected and token != expected:
-            return web.json_response({"error": "unauthorized"}, status=401)
+        auth_err = _check_admin_token(request, require_configured=False)
+        if auth_err is not None:
+            return auth_err
     return await handler(request)
 
 
@@ -542,15 +852,18 @@ async def allowlist_middleware(request: web.Request, handler):
 async def secure_middleware(request: web.Request, handler):
     allow_insecure = os.getenv("MESH_REGISTRY_ALLOW_INSECURE", "").lower() in ("1", "true", "yes")
     behind_proxy = os.getenv("MESH_REGISTRY_BEHIND_PROXY", "").lower() in ("1", "true", "yes")
+    trusted_https = (
+        behind_proxy
+        and _trusted_proxy(request.remote)
+        and _forwarded_proto(request.headers) == "https"
+    )
     if not allow_insecure:
-        is_secure = request.secure
-        if behind_proxy:
-            is_secure = is_secure or request.headers.get("X-Forwarded-Proto") == "https"
+        is_secure = request.secure or trusted_https
         if not is_secure:
             return web.json_response({"error": "https required"}, status=400)
     response = await handler(request)
     hsts_enabled = os.getenv("MESH_REGISTRY_HSTS", "").lower() in ("1", "true", "yes")
-    if hsts_enabled and (request.secure or (behind_proxy and request.headers.get("X-Forwarded-Proto") == "https")):
+    if hsts_enabled and (request.secure or trusted_https):
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
     return response
 
@@ -563,20 +876,9 @@ def _rate_limit_key(request: web.Request) -> str | None:
 
 
 def _prune_rate_limit_state(now: float) -> None:
-    expired = [
-        key
-        for key, (_count, window) in _rate_limit_state.items()
-        if now - window > _RATE_LIMIT_WINDOW_SECONDS
-    ]
-    for key in expired:
-        del _rate_limit_state[key]
-
-    # Even a correctly resolved address space can be large. Bound the map so
-    # per-source bookkeeping cannot grow without limit; expired entries are
-    # preferred victims, then insertion order (dict order is stable in Python).
-    while len(_rate_limit_state) >= max(1, _RATE_LIMIT_MAX_KEYS):
-        oldest = next(iter(_rate_limit_state))
-        del _rate_limit_state[oldest]
+    _prune_bounded_window(
+        _rate_limit_state, now, _RATE_LIMIT_WINDOW_SECONDS, _RATE_LIMIT_MAX_KEYS
+    )
 
 
 @web.middleware
@@ -605,6 +907,10 @@ def create_app(store_path: str | None = None) -> web.Application:
     _trusted_proxy_networks()
     app = web.Application(middlewares=[allowlist_middleware, secure_middleware, admin_token_middleware, rate_limit_middleware])
     app[AppKeyStore] = SqliteStore(Path(store_path))
+    app[AppKeyReplay] = ReplayWindow(
+        ttl=MAX_REPLAY_SKEW_SECONDS * 2, max_size=20_000
+    )
+    app[AppKeyAdminFail] = {}
     app.router.add_post("/register", register)
     app.router.add_get("/peers", list_peers)
     app.router.add_get("/peers/{name}", get_peer)

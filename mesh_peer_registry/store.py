@@ -1,8 +1,10 @@
 """Persistence layer for the mesh peer registry."""
 from __future__ import annotations
 
+import operator
 import sqlite3
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -38,14 +40,21 @@ class SqliteStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _conn(self) -> sqlite3.Connection:
+    def _conn(self, *, isolation_level: str | None = "") -> sqlite3.Connection:
         # factory=: see _ClosingConnection — the default connection leaks one fd per `with` block.
-        conn = sqlite3.connect(str(self.path), timeout=5, factory=_ClosingConnection)
+        conn = sqlite3.connect(
+            str(self.path),
+            timeout=5,
+            isolation_level=isolation_level,
+            factory=_ClosingConnection,
+        )
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA synchronous=NORMAL")
         return conn
 
     def _init_db(self) -> None:
         with self._conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS peers (
@@ -146,6 +155,75 @@ class SqliteStore:
                     peer.last_seen,
                 ),
             )
+
+    def put_pinned(
+        self,
+        peer: PeerInfo,
+        *,
+        expected_public_key: str | None = None,
+        allow_key_change: bool = False,
+        key_eq: Callable[[str, str], bool] = operator.eq,
+    ) -> tuple[bool, PeerInfo | None]:
+        """Atomically insert or update a peer without TOCTOU key-pinning races.
+
+        Runs inside a ``BEGIN IMMEDIATE`` write transaction so concurrent
+        registrations across connections/processes are serialized by SQLite.
+        Returns ``(True, peer)`` when written, or ``(False, existing)`` when
+        refused because the stored public key does not permit the write.
+        """
+        now = time.time()
+        if not peer.created_at:
+            peer.created_at = now
+        if not peer.last_seen:
+            peer.last_seen = now
+        conn = self._conn(isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM peers WHERE name = ?", (peer.name,)
+            ).fetchone()
+            existing = self._row_to_peer(row) if row else None
+            if existing is not None:
+                if allow_key_change:
+                    if expected_public_key is not None and not key_eq(
+                        existing.public_key, expected_public_key
+                    ):
+                        conn.execute("ROLLBACK")
+                        return False, existing
+                elif not key_eq(existing.public_key, peer.public_key):
+                    conn.execute("ROLLBACK")
+                    return False, existing
+            conn.execute(
+                """
+                INSERT INTO peers (name, url, public_key, role, description, ttl, created_at, last_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    url=excluded.url,
+                    public_key=excluded.public_key,
+                    role=excluded.role,
+                    description=excluded.description,
+                    ttl=excluded.ttl,
+                    last_seen=excluded.last_seen
+                """,
+                (
+                    peer.name,
+                    peer.url,
+                    peer.public_key,
+                    peer.role,
+                    peer.description,
+                    peer.ttl,
+                    peer.created_at,
+                    peer.last_seen,
+                ),
+            )
+            conn.execute("COMMIT")
+            return True, peer
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
 
     def touch(self, name: str) -> bool:
         now = time.time()
