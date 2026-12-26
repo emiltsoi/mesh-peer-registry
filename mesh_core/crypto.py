@@ -53,6 +53,16 @@ def generate_keypair() -> tuple[str, str]:
 
 def private_key_path(name: str, override: str | Path | None = None) -> Path:
     """Return the private key path for an agent."""
+    if (
+        not isinstance(name, str)
+        or not name.strip()
+        or "\x00" in name
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or name.strip() == "."
+    ):
+        raise ValueError(f"Invalid agent key name: {name!r}")
     if override:
         return Path(os.path.expanduser(override))
     return DEFAULT_KEY_DIR / f"{name}.pem"
@@ -79,7 +89,20 @@ def load_or_generate_keypair(
         return private_pem, public_from_private(private_pem)
 
     private_pem, public_pem = generate_keypair()
-    path.write_text(private_pem, encoding="utf-8")
+    try:
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        existing_pem = path.read_text(encoding="utf-8")
+        return existing_pem, public_from_private(existing_pem)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(private_pem)
+    except BaseException:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     try:
         path.chmod(0o600)
     except OSError:
@@ -110,8 +133,18 @@ def _load_public_key(public_key_input: str) -> Ed25519PublicKey:
     """
     raw = public_key_input.strip()
 
-    if "BEGIN PUBLIC KEY" in raw:
-        public_key = serialization.load_pem_public_key(raw.encode("utf-8"))
+    if "BEGIN PUBLIC KEY" in raw or "END PUBLIC KEY" in raw:
+        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        if (
+            not lines
+            or lines[0] != "-----BEGIN PUBLIC KEY-----"
+            or lines[-1] != "-----END PUBLIC KEY-----"
+            or sum(1 for ln in lines if ln == "-----BEGIN PUBLIC KEY-----") != 1
+            or sum(1 for ln in lines if ln == "-----END PUBLIC KEY-----") != 1
+        ):
+            raise ValueError("Invalid PEM public key framing")
+        canonical_pem = "\n".join(lines) + "\n"
+        public_key = serialization.load_pem_public_key(canonical_pem.encode("utf-8"))
         if not isinstance(public_key, Ed25519PublicKey):
             raise ValueError("PEM key is not Ed25519")
         return public_key
@@ -172,7 +205,13 @@ def verify_message(public_key_input: str, message: str | bytes, signature_b64: s
 
 def canonicalize_json(payload: dict) -> bytes:
     """Return a deterministic JSON encoding of a payload for signing."""
-    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
 
 
 def sign_json(private_key_pem: str, payload: dict) -> str:

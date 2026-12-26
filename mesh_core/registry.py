@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import re
 import ssl
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from .crypto import sign_json, spki_hash_from_cert
@@ -13,27 +16,51 @@ from .models import PeerInfo
 
 __all__ = ["RegistryClient", "RegistryClientError"]
 
+MAX_REGISTRY_RESPONSE_BYTES = 4 * 1024 * 1024
+_PIN_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _normalize_pin(pin: str | None) -> str:
+    norm = (pin or "").lower().strip()
+    if norm and not _PIN_HEX_RE.fullmatch(norm):
+        raise ValueError("SPKI pin must be a 64-character hexadecimal SHA-256 digest")
+    return norm
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP redirects."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise RegistryClientError(status=code, message="redirects are not allowed")
+
 
 class _PinningSSLContext(ssl.SSLContext):
     """SSL context that optionally pins the server certificate's SPKI."""
 
+    def __new__(cls, pin: str | None = None):
+        return super().__new__(cls, ssl.PROTOCOL_TLS_CLIENT)
+
     def __init__(self, pin: str | None = None):
-        super().__init__(ssl.PROTOCOL_TLS_CLIENT)
-        self._pin = (pin or "").lower().strip()
+        super().__init__()
+        self._pin = _normalize_pin(pin)
         if self._pin:
             self.load_default_certs()
 
     def wrap_socket(self, *args, **kwargs):
         sock = super().wrap_socket(*args, **kwargs)
         if self._pin:
-            cert = sock.getpeercert(binary_form=True)
-            if not cert:
-                raise ssl.SSLError("no peer certificate for pinning")
-            got = spki_hash_from_cert(cert)
-            if got != self._pin:
-                raise ssl.SSLError(
-                    f"certificate pinning mismatch: expected {self._pin[:16]}..., got {got[:16]}..."
-                )
+            try:
+                cert = sock.getpeercert(binary_form=True)
+                if not cert:
+                    raise ssl.SSLError("no peer certificate for pinning")
+                got = spki_hash_from_cert(cert).lower()
+                if not hmac.compare_digest(got, self._pin):
+                    raise ssl.SSLError(
+                        f"certificate pinning mismatch: expected {self._pin[:16]}..., got {got[:16]}..."
+                    )
+            except BaseException:
+                sock.close()
+                raise
         return sock
 
 
@@ -59,7 +86,13 @@ class RegistryClient:
         allow_insecure: bool = False,
     ) -> None:
         url = registry_url.strip()
-        if url.lower().startswith("http://"):
+        parsed = urllib.parse.urlparse(url)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            raise ValueError(
+                f"Unsupported registry URL scheme {parsed.scheme!r}; must be http or https"
+            )
+        if scheme == "http":
             env_allow = os.getenv("MESH_REGISTRY_ALLOW_INSECURE", "").lower()
             if not allow_insecure and env_allow not in ("1", "true", "yes"):
                 raise RegistryClientError(
@@ -70,10 +103,12 @@ class RegistryClient:
         self.private_key_pem = private_key_pem
         self.public_key_pem = public_key_pem
         self.timeout = timeout
-        self._pin = (pin or os.getenv("MESH_REGISTRY_PIN", "")).lower().strip()
+        self._pin = _normalize_pin(pin or os.getenv("MESH_REGISTRY_PIN", ""))
         self._context: ssl.SSLContext | None = None
-        if self.registry_url.lower().startswith("https://"):
-            self._context = _PinningSSLContext(self._pin) if self._pin else ssl.create_default_context()
+        if scheme == "https":
+            self._context = (
+                _PinningSSLContext(self._pin) if self._pin else ssl.create_default_context()
+            )
 
     def _request(
         self,
@@ -97,14 +132,33 @@ class RegistryClient:
         req = urllib.request.Request(
             url, data=data, headers=headers, method=method
         )
-        kwargs: dict[str, object] = {"timeout": self.timeout}
+        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
         if self._context is not None:
-            kwargs["context"] = self._context
+            handlers.append(urllib.request.HTTPSHandler(context=self._context))
+        opener = urllib.request.build_opener(*handlers)
         try:
-            with urllib.request.urlopen(req, **kwargs) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+            with opener.open(req, timeout=self.timeout) as resp:
+                raw = resp.read(MAX_REGISTRY_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_REGISTRY_RESPONSE_BYTES:
+                    raise RegistryClientError(
+                        status=0,
+                        message=(
+                            f"registry response exceeded maximum size of "
+                            f"{MAX_REGISTRY_RESPONSE_BYTES} bytes"
+                        ),
+                    )
+                return json.loads(raw.decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8")
+            raw_err = exc.read(MAX_REGISTRY_RESPONSE_BYTES + 1)
+            if len(raw_err) > MAX_REGISTRY_RESPONSE_BYTES:
+                raise RegistryClientError(
+                    status=exc.code,
+                    message=(
+                        f"registry error response exceeded maximum size of "
+                        f"{MAX_REGISTRY_RESPONSE_BYTES} bytes"
+                    ),
+                ) from exc
+            body = raw_err.decode("utf-8", errors="replace")
             try:
                 detail = json.loads(body)
             except json.JSONDecodeError:
@@ -128,10 +182,7 @@ class RegistryClient:
         }
         if ttl is not None:
             payload["ttl"] = ttl
-        result = self._request("POST", "/register", payload, payload)
-        # Refresh last_seen after registration so a peer with short TTL stays alive.
-        self.refresh(name)
-        return result
+        return self._request("POST", "/register", payload, payload)
 
     def list_peers(
         self,
@@ -139,28 +190,30 @@ class RegistryClient:
         limit: int = 0,
         offset: int = 0,
     ) -> list[PeerInfo]:
-        qs = []
+        params: dict[str, str | int] = {}
         if role:
-            qs.append(f"role={role}")
+            params["role"] = role
         if limit:
-            qs.append(f"limit={limit}")
+            params["limit"] = limit
         if offset:
-            qs.append(f"offset={offset}")
+            params["offset"] = offset
         path = "/peers"
-        if qs:
-            path += "?" + "&".join(qs)
+        if params:
+            path += "?" + urllib.parse.urlencode(params)
         data = self._request("GET", path)
         return [PeerInfo(**p) for p in data.get("peers", [])]
 
     def refresh(self, name: str) -> dict:
         sig_payload = {"name": name, "action": "refresh"}
+        quoted = urllib.parse.quote(name, safe="")
         return self._request(
-            "POST", f"/peers/{name}/refresh", signature_payload=sig_payload
+            "POST", f"/peers/{quoted}/refresh", signature_payload=sig_payload
         )
 
     def get_peer(self, name: str) -> PeerInfo | None:
+        quoted = urllib.parse.quote(name, safe="")
         try:
-            data = self._request("GET", f"/peers/{name}")
+            data = self._request("GET", f"/peers/{quoted}")
             return PeerInfo(**data)
         except RegistryClientError as exc:
             if exc.status == 404:
@@ -169,6 +222,7 @@ class RegistryClient:
 
     def deregister(self, name: str) -> dict:
         sig_payload = {"name": name, "action": "deregister"}
+        quoted = urllib.parse.quote(name, safe="")
         return self._request(
-            "DELETE", f"/peers/{name}", signature_payload=sig_payload
+            "DELETE", f"/peers/{quoted}", signature_payload=sig_payload
         )

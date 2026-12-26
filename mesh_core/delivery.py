@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import ipaddress
 import json
 import logging
@@ -11,17 +12,50 @@ import ssl
 import time
 import urllib.error
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlparse
 
 from mesh_core.crypto import sign_message
 from mesh_core.dsn import send_delivery_error
 from mesh_core.envelope import MeshEnvelope
-from mesh_core.network import is_local_target_host
 
 logger = logging.getLogger(__name__)
 
 _CGNAT = ipaddress.ip_network("100.64.0.0/10")
 _BENCHMARK = ipaddress.ip_network("198.18.0.0/15")
+MAX_WEBHOOK_RESPONSE_BYTES = 64 * 1024
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that connects TCP to a resolved IP with SNI/cert verification for the original host."""
+
+    def __init__(
+        self,
+        resolved_ip: str,
+        port: int,
+        *,
+        sni_host: str,
+        timeout: float,
+        context: ssl.SSLContext,
+    ) -> None:
+        super().__init__(resolved_ip, port, timeout=timeout, context=context)
+        self._resolved_ip = resolved_ip
+        self._sni_host = sni_host
+
+    def connect(self) -> None:
+        sock = socket.create_connection(
+            (self._resolved_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+        try:
+            self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_host)
+        except BaseException:
+            sock.close()
+            raise
 
 
 @dataclass
@@ -36,15 +70,29 @@ class DeliveryResult:
     detail: dict | None = None
 
 
+def _unmap_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Unmap IPv4-mapped IPv6 addresses to their IPv4 form."""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return ip_obj.ipv4_mapped
+    return ip_obj
+
+
 def _is_ip_blocked(
     ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_loopback: bool
 ) -> bool:
     """Return True when `ip_obj` must be rejected for the given policy."""
+    ip_obj = _unmap_ip(ip_obj)
     if ip_obj in _CGNAT or ip_obj in _BENCHMARK:
         return True
+    # Check is_loopback before is_reserved so IPv6 ::1 is allowed when
+    # allow_loopback=True on Python 3.10-3.11 where ::1 reports is_reserved=True.
+    if ip_obj.is_loopback:
+        return not allow_loopback
     if ip_obj.is_multicast or ip_obj.is_reserved or ip_obj.is_unspecified:
         return True
-    if ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_link_local:
+    if ip_obj.is_private or ip_obj.is_link_local:
         return not allow_loopback
     return False
 
@@ -90,7 +138,7 @@ def _resolve_target_url(
         if _is_ip_blocked(ip_obj, allow_loopback=allow_loopback):
             if allow_loopback:
                 continue
-            scope = "Loopback" if ip_obj.is_loopback else "Private/reserved"
+            scope = "Loopback" if _unmap_ip(ip_obj).is_loopback else "Private/reserved"
             raise ValueError(f"{scope} address blocked: {ip_obj}")
         allowed.append(ip_obj)
     if not allowed:
@@ -105,6 +153,9 @@ def _pinned_request(
     timeout: float,
     allow_loopback: bool,
     resolved_ip_objs: list[ipaddress.IPv4Address | ipaddress.IPv6Address],
+    *,
+    verify_tls: bool = True,
+    ssl_context: ssl.SSLContext | None = None,
 ) -> bytes:
     """Make a single POST to a resolved IP while preserving SNI/Host."""
     parsed = urlparse(url)
@@ -118,7 +169,8 @@ def _pinned_request(
     if parsed.query:
         path = f"{path}?{parsed.query}"
 
-    host_header = host if parsed.port is None else f"{host}:{port}"
+    host_for_hdr = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    host_header = host_for_hdr if parsed.port is None else f"{host_for_hdr}:{port}"
     req_headers = dict(headers)
     req_headers.setdefault("Host", host_header)
 
@@ -127,19 +179,25 @@ def _pinned_request(
         if _is_ip_blocked(ip_obj, allow_loopback=allow_loopback):
             if allow_loopback:
                 continue
-            scope = "Loopback" if ip_obj.is_loopback else "Private/reserved"
+            scope = "Loopback" if _unmap_ip(ip_obj).is_loopback else "Private/reserved"
             raise ValueError(f"{scope} address blocked: {ip_obj}")
 
         resolved_ip = str(ip_obj)
         if parsed.scheme == "https":
-            if allow_loopback:
+            if ssl_context is not None:
+                context = ssl_context
+            elif verify_tls:
+                context = ssl.create_default_context()
+            else:
                 context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                 context.check_hostname = False
                 context.verify_mode = ssl.CERT_NONE
-            else:
-                context = ssl.create_default_context()
-            conn: http.client.HTTPConnection = http.client.HTTPSConnection(
-                resolved_ip, port, timeout=timeout, context=context, server_hostname=host
+            conn: http.client.HTTPConnection = _PinnedHTTPSConnection(
+                resolved_ip,
+                port,
+                sni_host=host,
+                timeout=timeout,
+                context=context,
             )
         else:
             conn = http.client.HTTPConnection(resolved_ip, port, timeout=timeout)
@@ -147,7 +205,17 @@ def _pinned_request(
         try:
             conn.request("POST", path, body=body, headers=req_headers)
             resp = conn.getresponse()
-            data = resp.read()
+            if 300 <= resp.status < 400:
+                location = resp.getheader("Location") or ""
+                reason = f"Redirect refused ({location})" if location else "Redirect refused"
+                raise urllib.error.HTTPError(
+                    url, resp.status, reason, resp.headers, io.BytesIO(b"")
+                )
+            data = resp.read(MAX_WEBHOOK_RESPONSE_BYTES + 1)
+            if len(data) > MAX_WEBHOOK_RESPONSE_BYTES:
+                raise ValueError(
+                    f"Response body exceeded maximum size of {MAX_WEBHOOK_RESPONSE_BYTES} bytes"
+                )
             if resp.status >= 400:
                 err = urllib.error.HTTPError(
                     url, resp.status, resp.reason, resp.headers, resp
@@ -207,6 +275,8 @@ def _exception_to_reason(exc: Exception) -> str:
     """Map a delivery exception to a short, stable reason code."""
     if isinstance(exc, urllib.error.HTTPError):
         code = exc.code
+        if 300 <= code < 400:
+            return "redirect-refused"
         if code in (401, 403):
             return "unauthorized"
         if code == 404:
@@ -236,20 +306,26 @@ class DeliveryClient:
         private_key_pem: str,
         sign_timestamp: bool = True,
         allow_loopback: bool = False,
+        verify_tls: bool = True,
+        ssl_context: ssl.SSLContext | None = None,
         retries: int = 3,
         backoff: float = 1.0,
         timeout: float = 10.0,
         dsn_enabled: bool = True,
         agent_name: str = "",
+        vault_path: str | Path | None = None,
     ) -> None:
         self.private_key_pem = private_key_pem
         self.sign_timestamp = sign_timestamp
         self.allow_loopback = allow_loopback
+        self.verify_tls = verify_tls
+        self.ssl_context = ssl_context
         self.retries = max(1, retries)
         self.backoff = max(0.0, backoff)
         self.timeout = max(1.0, timeout)
         self.dsn_enabled = dsn_enabled
         self.agent_name = agent_name
+        self.vault_path = vault_path
 
     def send(
         self,
@@ -265,12 +341,8 @@ class DeliveryClient:
 
         Returns DeliveryResult with delivery_id or error reason.
         """
-        # Respect allow_loopback override in the target URL if present.
-        from urllib.parse import urlparse
-
-        parsed = urlparse(target_url)
         if allow_loopback is None:
-            allow_loopback = self.allow_loopback or is_local_target_host(parsed.hostname or "")
+            allow_loopback = self.allow_loopback
 
         try:
             url, resolved_ip_objs = _resolve_target_url(target_url, allow_loopback=allow_loopback)
@@ -327,11 +399,16 @@ class DeliveryClient:
                     attempt_timeout,
                     allow_loopback=allow_loopback,
                     resolved_ip_objs=resolved_ip_objs,
+                    verify_tls=self.verify_tls,
+                    ssl_context=self.ssl_context,
                 )
                 result = json.loads(data.decode())
                 delivery_id = result.get("delivery_id", "unknown")
                 return DeliveryResult(delivery_id=delivery_id)
             except Exception as exc:  # noqa: BLE001
+                if isinstance(exc, urllib.error.HTTPError) and 300 <= exc.code < 400:
+                    last_exc = exc
+                    break
                 refusal = _error_body_json(exc)
                 if refusal and refusal.get("status") == "refused":
                     # A typed refusal is deterministic state — retrying in
@@ -393,5 +470,10 @@ class DeliveryClient:
                 original_to=envelope.recipient,
                 private_key_pem=self.private_key_pem,
                 agent_name=self.agent_name,
+                vault_path=self.vault_path,
+                allow_loopback=self.allow_loopback,
+                timeout=self.timeout,
+                retries=self.retries,
+                verify_tls=self.verify_tls,
             )
         return DeliveryResult(error=reason, detail=detail)

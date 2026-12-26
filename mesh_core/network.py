@@ -23,7 +23,11 @@ def is_loopback_bind_host(host: str | None) -> bool:
 
 
 def is_local_target_host(host: str) -> bool:
-    """Return True when `host` is a known local/loopback/private endpoint."""
+    """Return True when `host` is a known local/loopback/private endpoint.
+
+    Link-local addresses (e.g. cloud IMDS 169.254.169.254 / fe80::/10) are
+    never classified as local target hosts.
+    """
     host = (host or "").lower().strip()
     if not host:
         return False
@@ -34,4 +38,8 @@ def is_local_target_host(host: str) -> bool:
         ip_obj = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return bool(ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_link_local)
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if ip_obj.is_link_local:
+        return False
+    return bool(ip_obj.is_loopback or ip_obj.is_private)

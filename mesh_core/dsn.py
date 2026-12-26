@@ -5,14 +5,18 @@ from __future__ import annotations
 import logging
 import os
 import re
+import threading
 import time
 import uuid
+from pathlib import Path
 
-from mesh_core.envelope import MeshEnvelope, validate_envelope_token
+from mesh_core.envelope import EnvelopeError, MeshEnvelope, validate_envelope_token
 
 logger = logging.getLogger(__name__)
 
-_DSN_RATE_BUCKETS: dict[str, tuple[int, float]] = {}
+_DSN_RATE_LOCK = threading.Lock()
+_DSN_MAX_RATE_BUCKETS = 2048
+_DSN_RATE_BUCKETS: dict[tuple[str, bool], tuple[int, float]] = {}
 
 
 def _dsn_enabled() -> bool:
@@ -35,15 +39,30 @@ def _check_dsn_rate_limit(to_agent: str, auth_failure: bool = False) -> bool:
         return False
     if limit <= 0:
         return True
-    now = time.time()
-    bucket = _DSN_RATE_BUCKETS.get(to_agent)
-    if bucket is None or now - bucket[1] > 60:
-        _DSN_RATE_BUCKETS[to_agent] = (1, now)
-        return True
-    count, window_start = bucket
-    count += 1
-    _DSN_RATE_BUCKETS[to_agent] = (count, window_start)
-    return count <= limit
+    key = (to_agent.lower(), bool(auth_failure))
+    now = time.monotonic()
+    with _DSN_RATE_LOCK:
+        bucket = _DSN_RATE_BUCKETS.get(key)
+        if bucket is None or now - bucket[1] > 60:
+            if (
+                key not in _DSN_RATE_BUCKETS
+                and len(_DSN_RATE_BUCKETS) >= _DSN_MAX_RATE_BUCKETS
+            ):
+                expired = [
+                    k for k, (_, ws) in _DSN_RATE_BUCKETS.items() if now - ws > 60
+                ]
+                for k in expired:
+                    _DSN_RATE_BUCKETS.pop(k, None)
+                while len(_DSN_RATE_BUCKETS) >= _DSN_MAX_RATE_BUCKETS:
+                    oldest = next(iter(_DSN_RATE_BUCKETS))
+                    _DSN_RATE_BUCKETS.pop(oldest, None)
+            _DSN_RATE_BUCKETS.pop(key, None)
+            _DSN_RATE_BUCKETS[key] = (1, now)
+            return True
+        count, window_start = bucket
+        count += 1
+        _DSN_RATE_BUCKETS[key] = (count, window_start)
+        return count <= limit
 
 
 def _safe_reason(reason: str) -> str:
@@ -89,6 +108,11 @@ def send_delivery_error(
     agent_name: str,
     target_url: str | None = None,
     is_dsn: bool = False,
+    vault_path: str | Path | None = None,
+    allow_loopback: bool = False,
+    timeout: float = 10.0,
+    retries: int = 3,
+    verify_tls: bool = True,
 ) -> None:
     """Best-effort delivery of a DSN to the interested party."""
     if not _dsn_enabled():
@@ -104,14 +128,18 @@ def send_delivery_error(
         dsn_from = validate_envelope_token(dsn_from, "dsn_from").lower()
         dsn_to = validate_envelope_token(dsn_to, "dsn_to").lower()
         original_id = validate_envelope_token(original_id, "original_id")
-    except ValueError as exc:
+    except (EnvelopeError, ValueError) as exc:
         logger.warning("[mesh] DSN invalid envelope token: %s", exc)
         return
 
     if not target_url:
         from mesh_core.identity import IdentityVault
 
-        vault = IdentityVault()
+        vault = (
+            IdentityVault(root=Path(vault_path))
+            if vault_path is not None
+            else IdentityVault()
+        )
         target_url = vault.get_webhook_url(dsn_to)
         if not target_url:
             logger.warning("[mesh] DSN target %s has no webhook URL", dsn_to)
@@ -123,6 +151,10 @@ def send_delivery_error(
     client = DeliveryClient(
         private_key_pem=private_key_pem,
         agent_name=agent_name,
+        allow_loopback=allow_loopback,
+        timeout=timeout,
+        retries=retries,
+        verify_tls=verify_tls,
     )
     result = client.send(
         envelope,
