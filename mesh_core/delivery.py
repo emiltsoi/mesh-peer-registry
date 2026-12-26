@@ -109,11 +109,16 @@ def _resolve_host(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Addre
         raise ValueError(f"No addresses for host {host}")
 
     ip_objs: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    seen: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
     for _, _, _, _, sockaddr in addrinfo:
         try:
-            ip_objs.append(ipaddress.ip_address(sockaddr[0]))
+            ip_obj = ipaddress.ip_address(sockaddr[0])
         except ValueError:
             continue
+        if ip_obj in seen:
+            continue
+        seen.add(ip_obj)
+        ip_objs.append(ip_obj)
     if not ip_objs:
         raise ValueError(f"No valid IP addresses for host {host}")
     return ip_objs
@@ -227,6 +232,8 @@ def _pinned_request(
                 raise err
             return data
         except (TimeoutError, OSError, http.client.HTTPException) as exc:
+            if isinstance(exc, urllib.error.HTTPError) and 300 <= exc.code < 400:
+                raise
             last_exc = exc
             continue
         finally:
